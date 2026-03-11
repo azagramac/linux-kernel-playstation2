@@ -7,7 +7,7 @@
  * Public License Version 2. See the file "COPYING" in the main
  * directory of this archive for more details.
  *
- * $Id: sdcall.h,v 1.4.2.3 2001/09/19 10:08:23 takemura Exp $
+ * $Id: sdcall.h,v 1.1.2.4 2002/08/20 05:17:43 hgc Exp $
  */
 
 #include <asm/ps2/sifdefs.h>
@@ -16,11 +16,6 @@
 static __inline__ int ps2sdcall_init(int flag, int *resiop)
 {
 	struct sbr_sound_init_arg arg;
-
-#ifdef CONFIG_PS2_SBIOS_VER_CHECK
-	if (sbios(SB_GETVER, NULL) < 0x0201)
-		return -1;
-#endif
 
 	arg.flag = flag;
 	do {
@@ -43,7 +38,7 @@ static __inline__ int ps2sdcall_get_reg(int reg, u_int *data)
 
 	arg.idx = reg;
 
-	res = sbios(SB_SOUND_SREG, &arg);
+	res = sbios(SB_SOUND_GREG, &arg);
 	*data = arg.data;
 
 	return (res);
@@ -130,29 +125,13 @@ ps2sdcall_trans_callback(int channel,
 	return (res);
 }
 
-static __inline__ int ps2sdcall_voice_trans(int channel, u_int mode,
-					    u_int addr,
-					    u_int spu_addr, u_int size,
-					    int *resiop)
+static __inline__ int ps2sdcall_remote(int *command, int *resiop)
 {
-	struct sbr_sound_trans_arg arg;
-
-	arg.channel = channel;
-	arg.mode = mode;
-	arg.addr = addr;
-	arg.size = size;
-	arg.start_addr= spu_addr;
-
-	return sbios_rpc(SBR_SOUND_VOICE_TRANS, &arg, resiop);
-}
-
-static __inline__ int ps2sdcall_voice_trans_stat(int channel, int flag,
-						 int *resiop)
-{
-	struct sbr_sound_trans_stat_arg arg;
-
-	arg.channel = channel;
-	arg.flag = flag;
-
-	return sbios_rpc(SBR_SOUND_VOICE_TRANSSTAT, &arg, resiop);
+	/*
+	 * XXX, 
+	 * struct sbr_sound_remote_arg in asm/mips/ps2/sbcall.h and
+	 * struct ps2sd_command must have common members and alignments.
+	 * double check if you change this structure.
+	 */
+	return sbios_rpc(SBR_SOUND_REMOTE, command, resiop);
 }

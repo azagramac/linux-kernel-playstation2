@@ -1,3 +1,5 @@
+/* $USAGI: transp_v6.h,v 1.3 2000/12/29 07:07:53 yoshfuji Exp $ */
+
 #ifndef _TRANSP_V6_H
 #define _TRANSP_V6_H
 
@@ -13,6 +15,8 @@ extern struct proto rawv6_prot;
 extern struct proto udpv6_prot;
 extern struct proto tcpv6_prot;
 
+struct flowi;
+
 extern void				rawv6_init(void);
 extern void				udpv6_init(void);
 extern void				tcpv6_init(void);
@@ -26,10 +30,9 @@ extern int			datagram_recv_ctl(struct sock *sk,
 						  struct sk_buff *skb);
 
 extern int			datagram_send_ctl(struct msghdr *msg,
-						  int *oif,
-						  struct in6_addr **src_addr,
+						  struct flowi *fl,
 						  struct ipv6_txoptions *opt,
-						  int *hlimit);
+						  int *hlimit, int *tclass);
 
 #define		LOOPBACK4_IPV6		__constant_htonl(0x7f000006)
 

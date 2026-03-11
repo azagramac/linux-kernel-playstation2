@@ -1,6 +1,6 @@
 /* 
         pseudo.h    (c) 1997-8  Grant R. Guenther <grant@torque.net>
-                                Under the terms of the GNU public license.
+                                Under the terms of the GNU General Public License.
 
 	This is the "pseudo-interrupt" logic for parallel port drivers.
 
@@ -49,8 +49,8 @@ static int ps_nice = 0;
 
 static spinlock_t ps_spinlock __attribute__((unused)) = SPIN_LOCK_UNLOCKED;
 
-static struct timer_list ps_timer = {0,0,0,0,ps_timer_int};
-static struct tq_struct ps_tq = {0,0,ps_tq_int,NULL};
+static struct timer_list ps_timer = { function: ps_timer_int };
+static struct tq_struct ps_tq = { routine: ps_tq_int };
 
 static void ps_set_intr( void (*continuation)(void), 
 			 int (*ready)(void),
@@ -71,7 +71,7 @@ static void ps_set_intr( void (*continuation)(void),
                 disable_hlt();
 #endif
 		ps_tq_active = 1;
-                queue_task(&ps_tq,&tq_scheduler);
+                schedule_task(&ps_tq);
 	}
 
         if (!ps_timer_active) {
@@ -102,7 +102,7 @@ static void ps_tq_int( void *data )
 		spin_unlock_irqrestore(&ps_spinlock,flags);
 		return;
 	}
-        if (!ps_ready || ps_ready() || (jiffies >= ps_timeout)) {
+        if (!ps_ready || ps_ready() || time_after_eq(jiffies, ps_timeout)) {
                 ps_continuation = NULL;
         	spin_unlock_irqrestore(&ps_spinlock,flags);
                 con();
@@ -114,7 +114,7 @@ static void ps_tq_int( void *data )
 #endif
 
         ps_tq_active = 1;
-	queue_task(&ps_tq,&tq_scheduler);
+	schedule_task(&ps_tq);
         spin_unlock_irqrestore(&ps_spinlock,flags);
 }
 
@@ -131,7 +131,7 @@ static void ps_timer_int( unsigned long data)
 	        spin_unlock_irqrestore(&ps_spinlock,flags);
 		return;
 	}
-        if (!ps_ready || ps_ready() || (jiffies >= ps_timeout)) {
+        if (!ps_ready || ps_ready() || time_after_eq(jiffies, ps_timeout)) {
                 ps_continuation = NULL;
 	        spin_unlock_irqrestore(&ps_spinlock,flags);
                 con();

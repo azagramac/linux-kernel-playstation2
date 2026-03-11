@@ -1,20 +1,20 @@
 /*
  *  PlayStation 2 Game Controller driver
  *
- *        Copyright (C) 2000, 2001  Sony Computer Entertainment Inc.
+ *        Copyright (C) 2000-2002  Sony Computer Entertainment Inc.
  *
  *  This file is subject to the terms and conditions of the GNU General
  *  Public License Version 2. See the file "COPYING" in the main
  *  directory of this archive for more details.
  *
- * $Id: pad.c,v 1.10.6.1 2001/09/19 10:08:22 takemura Exp $
+ * $Id: pad.c,v 1.1.2.11 2002/11/20 10:48:14 takemura Exp $
  */
 
 #include <linux/module.h>
 #include <linux/kernel.h>
 #include <linux/init.h>
 #include <linux/poll.h>
-#include <linux/malloc.h>
+#include <linux/slab.h>
 #include <linux/major.h>
 #include <asm/addrspace.h>
 #include <asm/uaccess.h>
@@ -29,9 +29,9 @@
 
 #define PORT(n)		(((n) & 0x10) >> 4)
 #define SLOT(n)		(((n) & 0x0f) >> 0)
-#define NPORTS		2
-#define NSLOTS		1	/* currently, we doesn't support multitap */
-#define MAXNPADS	8
+#define NPORTS		PS2PAD_NPORTS
+#define NSLOTS		PS2PAD_NSLOTS
+#define MAXNPADS	PS2PAD_MAXNPADS
 #define DMABUFSIZE	(16 * 16)
 #define INTERVAL_TIME  	HZ/10	/* 100ms */
 
@@ -50,7 +50,7 @@ static inline void ps2pad_update_status(void);
 static int lock(void);
 static void unlock(void);
 
-static int ps2pad_read_proc(char *, char **, off_t, int, int);
+static int ps2pad_read_proc(char *, char **, off_t, int, int *, void *);
 static ssize_t ps2pad_read(struct file *, char *, size_t, loff_t *);
 static unsigned int ps2pad_poll(struct file *file, poll_table * wait);
 static int ps2pad_ioctl(struct inode *, struct file *, u_int, u_long);
@@ -64,70 +64,50 @@ static int ps2pad_ctl_release(struct inode *, struct file *);
 
 static int ps2pad_major = PS2PAD_MAJOR;
 
-#ifdef MODULE
-EXPORT_NO_SYMBOLS;
 MODULE_PARM(ps2pad_major, "0-255i");
-#endif
 
-#define PS2PAD_DEBUG
+//#define PS2PAD_DEBUG
 #ifdef PS2PAD_DEBUG
 int ps2pad_debug = 0;
 #define DPRINT(fmt, args...) \
 	if (ps2pad_debug) printk(KERN_CRIT "ps2pad: " fmt, ## args)
-#ifdef MODULE
 MODULE_PARM(ps2pad_debug, "0-1i");
-#endif
 #else
-#define DPRINT(fmt, args...)
+#define DPRINT(fmt, args...) do {} while (0)
 #endif
 
 #define ARRAYSIZEOF(a)	(sizeof(a)/sizeof(*(a)))
 
 struct ps2pad_libctx ps2pad_pads[MAXNPADS];
 int ps2pad_npads = 0;
-static struct wait_queue *lockq = NULL;
+EXPORT_SYMBOL(ps2pad_pads);
+EXPORT_SYMBOL(ps2pad_npads);
+
+static DECLARE_WAIT_QUEUE_HEAD(lockq);
 static int locked = 0;
-static struct wait_queue *watchq = NULL;
+static DECLARE_WAIT_QUEUE_HEAD(watchq);
 static struct timer_list ps2pad_timer;
 static struct ps2pad_stat cur_stat[MAXNPADS];
 static struct ps2pad_stat new_stat[MAXNPADS];
-static int open_ctl_devices = 0;
+static int open_devices = 0;
+static int run_timer = 0;
 
 static struct file_operations ps2pad_fops = {
-	NULL,		/* lseek	*/
-	ps2pad_read,
-	NULL,		/* write	*/
-	NULL,		/* readdir	*/
-	ps2pad_poll,
-	ps2pad_ioctl,
-	NULL,		/* mmap		*/
-	ps2pad_open,
-	NULL,		/* flush	*/
-	ps2pad_release,
+	owner:		THIS_MODULE,
+	read:		ps2pad_read,
+	poll:		ps2pad_poll,
+	ioctl:		ps2pad_ioctl,
+	open:		ps2pad_open,
+	release:	ps2pad_release,
 };
 
 static struct file_operations ps2pad_ctlops = {
-	NULL,		/* lseek	*/
-	ps2pad_ctl_read,
-	NULL,		/* write	*/
-	NULL,		/* readdir	*/
-	ps2pad_ctl_poll,
-	ps2pad_ctl_ioctl,
-	NULL,		/* mmap		*/
-	NULL,		/* open		*/
-	NULL,		/* flush	*/
-	ps2pad_ctl_release,
+	owner:		THIS_MODULE,
+	read:		ps2pad_ctl_read,
+	poll:		ps2pad_ctl_poll,
+	ioctl:		ps2pad_ctl_ioctl,
+	release:	ps2pad_ctl_release,
 };
-
-#ifdef CONFIG_PROC_FS
-static struct proc_dir_entry ps2pad_proc_de = {
-	0, 6, "ps2pad",
-	S_IFREG|S_IRUGO, 1, 0, 0,
-	0, NULL,
-	ps2pad_read_proc, NULL,
-	NULL, NULL, NULL,
-};
-#endif
 
 char *pad_type_names[16] = {
 	"type 0",
@@ -257,6 +237,7 @@ ps2pad_start_timer()
 	DPRINT("start timer\n");
 	ps2pad_read_stat(cur_stat);
 	cli();
+	run_timer = 1;
 	ps2pad_do_timer(ps2pad_timer.data);
 	sti();
 }
@@ -265,15 +246,20 @@ static inline void
 ps2pad_stop_timer()
 {
 	DPRINT("stop timer\n");
+	cli();
+	run_timer = 0;
 	del_timer(&ps2pad_timer);
+	sti();
 }
 
 static inline void
 ps2pad_update_status()
 {
 	cli();
-	del_timer(&ps2pad_timer);
-	ps2pad_do_timer(ps2pad_timer.data);
+	if (run_timer) {
+		del_timer(&ps2pad_timer);
+		ps2pad_do_timer(ps2pad_timer.data);
+	}
 	sti();
 }
 
@@ -378,8 +364,9 @@ ps2pad_ioctl(struct inode *inode, struct file *filp, u_int cmd, u_long arg)
 	switch (cmd) {
 	case PS2PAD_IOCPRESSMODEINFO:
 		if (lock() < 0) return -ERESTARTSYS;
-		*(int*)(arg) = ps2padlib_InfoPressMode(port, slot);
+		res = ps2padlib_InfoPressMode(port, slot);
 		unlock();
+		return put_user(res, (int *)arg);
 		break;
 	case PS2PAD_IOCENTERPRESSMODE:
 		if (lock() < 0) return -ERESTARTSYS;
@@ -409,7 +396,7 @@ ps2pad_ioctl(struct inode *inode, struct file *filp, u_int cmd, u_long arg)
 		if (res < 0 || ARRAYSIZEOF(rstat_conv_table) <= res) {
 			return -EIO;
 		} else {
-			*(int*)(arg) = rstat_conv_table[res];
+			return put_user(rstat_conv_table[res], (int *)arg);
 		}
 		break;
 	case PS2PAD_IOCGETSTAT:
@@ -419,43 +406,54 @@ ps2pad_ioctl(struct inode *inode, struct file *filp, u_int cmd, u_long arg)
 		if (res < 0 || ARRAYSIZEOF(stat_conv_table) <= res) {
 			return -EIO;
 		} else {
-			*(int*)(arg) = stat_conv_table[res];
+			return put_user(stat_conv_table[res], (int *)arg);
 		}
 		break;
 	case PS2PAD_IOCACTINFO: {
-		struct ps2pad_actinfo *info = (struct ps2pad_actinfo *)arg;
+		struct ps2pad_actinfo info;
+		if (copy_from_user(&info, (char *)arg, sizeof(info)))
+		    return (-EFAULT);
 		if (lock() < 0) return -ERESTARTSYS;
-		res = ps2padlib_InfoAct(port, slot, info->actno, info->term);
+		res = ps2padlib_InfoAct(port, slot, info.actno, info.term);
 		unlock();
 		if (res < 0) return -EIO;
-		info->result = res;
-		return 0;
+		info.result = res;
+		res = copy_to_user((char *)arg, &info, sizeof(info));
+		return (res ? -EFAULT : 0);
 		}
 		break;
 	case PS2PAD_IOCCOMBINFO: {
-		struct ps2pad_combinfo *info = (struct ps2pad_combinfo *)arg;
+		struct ps2pad_combinfo info;
+		if (copy_from_user(&info, (char *)arg, sizeof(info)))
+		    return (-EFAULT);
 		if (lock() < 0) return -ERESTARTSYS;
-		res = ps2padlib_InfoComb(port, slot, info->listno, info->offs);
+		res = ps2padlib_InfoComb(port, slot, info.listno, info.offs);
 		unlock();
 		if (res < 0) return -EIO;
-		info->result = res;
-		return 0;
+		info.result = res;
+		res = copy_to_user((char *)arg, &info, sizeof(info));
+		return (res ? -EFAULT : 0);
 		}
 		break;
 	case PS2PAD_IOCMODEINFO: {
-		struct ps2pad_modeinfo *info = (struct ps2pad_modeinfo *)arg;
+		struct ps2pad_modeinfo info;
+		if (copy_from_user(&info, (char *)arg, sizeof(info)))
+		    return (-EFAULT);
 		if (lock() < 0) return -ERESTARTSYS;
-		res = ps2padlib_InfoMode(port, slot, info->term, info->offs);
+		res = ps2padlib_InfoMode(port, slot, info.term, info.offs);
 		unlock();
 		if (res < 0) return -EIO;
-		info->result = res;
-		return 0;
+		info.result = res;
+		res = copy_to_user((char *)arg, &info, sizeof(info));
+		return (res ? -EFAULT : 0);
 		}
 		break;
 	case PS2PAD_IOCSETMODE: {
-		struct ps2pad_mode *mode = (struct ps2pad_mode *)arg;
+		struct ps2pad_mode mode;
+		if (copy_from_user(&mode, (char *)arg, sizeof(mode)))
+		    return (-EFAULT);
 		if (lock() < 0) return -ERESTARTSYS;
-		res = ps2padlib_SetMainMode(port, slot, mode->offs, mode->lock);
+		res = ps2padlib_SetMainMode(port, slot, mode.offs, mode.lock);
 		unlock();
 		ps2pad_update_status();
 		if (res != 1) {
@@ -473,15 +471,17 @@ ps2pad_ioctl(struct inode *inode, struct file *filp, u_int cmd, u_long arg)
 		}
 		break;
 	case PS2PAD_IOCSETACTALIGN: {
-		struct ps2pad_act *act = (struct ps2pad_act *)arg;
-		if (6 < act->len) {
+		struct ps2pad_act act;
+		if (copy_from_user(&act, (char *)arg, sizeof(act)))
+		    return (-EFAULT);
+		if (6 < act.len) {
 			return EINVAL;
 		}
-		for (i = act->len; i < 6; i++) {
-			act->data[i] = 0xff;
+		for (i = act.len; i < 6; i++) {
+			act.data[i] = 0xff;
 		}
 		if (lock() < 0) return -ERESTARTSYS;
-		res = ps2padlib_SetActAlign(port, slot, act->data);
+		res = ps2padlib_SetActAlign(port, slot, act.data);
 		unlock();
 		ps2pad_update_status();
 		if (res != 1) return -EIO;
@@ -489,12 +489,14 @@ ps2pad_ioctl(struct inode *inode, struct file *filp, u_int cmd, u_long arg)
 		}
 		break;
 	case PS2PAD_IOCSETACT: {
-		struct ps2pad_act *act = (struct ps2pad_act *)arg;
-		if (6 < act->len) {
+		struct ps2pad_act act;
+		if (copy_from_user(&act, (char *)arg, sizeof(act)))
+		    return (-EFAULT);
+		if (6 < act.len) {
 			return EINVAL;
 		}
 		if (lock() < 0) return -ERESTARTSYS;
-		res = ps2padlib_SetActDirect(port, slot, act->data);
+		res = ps2padlib_SetActDirect(port, slot, act.data);
 		unlock();
 		if (res != 1) return -EIO;
 		return 0;
@@ -535,10 +537,6 @@ ps2pad_open(struct inode *inode, struct file *filp)
 		filp->f_op = &ps2pad_ctlops;
 
 		dev->stat_is_valid = 0;
-
-		if (open_ctl_devices++ == 0) {
-			ps2pad_start_timer();
-		}
 	} else {
 		/*
 		 * control device
@@ -572,7 +570,8 @@ ps2pad_open(struct inode *inode, struct file *filp)
 		dev->pad = &ps2pad_pads[i];
 	}
 
-	MOD_INC_USE_COUNT;
+	if (open_devices++ == 0)
+		ps2pad_start_timer();
 
 	return 0;
 }
@@ -623,7 +622,7 @@ ps2pad_ctl_ioctl(struct inode *inode, struct file *filp, u_int cmd, u_long arg)
 
 	switch (cmd) {
 	case PS2PAD_IOCGETNPADS:
-		*(int*)(arg) = ps2pad_npads;
+		return put_user(ps2pad_npads, (int *)arg);
 		break;
 	default:
 		return -EINVAL;
@@ -662,7 +661,8 @@ ps2pad_release(struct inode *inode, struct file *filp)
 
        	kfree(dev);
 
-	MOD_DEC_USE_COUNT;
+	if (--open_devices == 0)
+		ps2pad_stop_timer();
 
 	return 0;
 }
@@ -676,11 +676,8 @@ ps2pad_ctl_release(struct inode *inode, struct file *filp)
 
 	kfree(dev);
 
-	if (--open_ctl_devices == 0) {
+	if (--open_devices == 0)
 		ps2pad_stop_timer();
-	}
-
-	MOD_DEC_USE_COUNT;
 
 	return 0;
 }
@@ -690,15 +687,16 @@ static char* PadStateStr[] =
 {"DISCONNECT", "", "FINDCTP1", "", "", "EXECCMD", "STABLE", "ERROR" };
 
 static int
-ps2pad_read_proc(char *buf, char **start, off_t offset, int len, int unused)
+ps2pad_read_proc(char *page, char **start, off_t offset, int len, int *eof, void *data)
 {
 	int res;
 	int n, i, j;
-	char *p = buf;
-	u_char data[PS2PAD_DATASIZE];
+	char *p = page;
+	u_char buf[PS2PAD_DATASIZE];
 	char *tmp;
 
 	p += sprintf(p, "port slot status     type      button\n");
+	*eof = 1;
 
 	cli();
 	for (i = 0; i < ps2pad_npads; i++) {
@@ -708,30 +706,36 @@ ps2pad_read_proc(char *buf, char **start, off_t offset, int len, int unused)
 			     ps2pad_pads[i].port, ps2pad_pads[i].slot, tmp);
 
 		res = ps2padlib_Read(ps2pad_pads[i].port, ps2pad_pads[i].slot,
-				 data);
-		if (res != 0 && data[0] == 0) {
+				 buf);
+		if (res != 0 && buf[0] == 0) {
 			/* pad data is valid */
 			p += sprintf(p, " %-9s",
-				     pad_type_names[(data[1] & 0xf0) >> 4]);
-			p += sprintf(p, " %02X%02X ", data[2], data[3]);
-			n = (data[1] & 0x0f) * 2 + 2;
+				     pad_type_names[(buf[1] & 0xf0) >> 4]);
+			p += sprintf(p, " %02X%02X ", buf[2], buf[3]);
+			n = (buf[1] & 0x0f) * 2 + 2;
 			for (j = 4; j < n; j++) {
-				p += sprintf(p, "%02X", data[j]);
+				p += sprintf(p, "%02X", buf[j]);
 			}
 		}
 		p += sprintf(p, "\n");
 	}
 	sti();
 
-	return p - buf;
+	return (p - page);
 }
 #endif
 
-int ps2pad_init(void)
+static unsigned char *dmabuf;
+static int init_flags;
+#define INIT_LIB	(1<< 0)
+#define INIT_BUF	(1<< 1)
+#define INIT_DEV	(1<< 2)
+#define INIT_PROC	(1<< 3)
+
+int __init ps2pad_init(void)
 {
 	int res, i;
 	int port, slot;
-	unsigned char *dmabuf;
 
 	DPRINT("PlayStation 2 game pad: initialize...\n");
 
@@ -742,6 +746,7 @@ int ps2pad_init(void)
 		printk(KERN_ERR "ps2pad: failed to initialize\n");
 		return -EIO;
 	}
+	init_flags |= INIT_LIB;
 
 	/*
 	 * allocate memory space
@@ -751,6 +756,7 @@ int ps2pad_init(void)
 		printk(KERN_ERR "ps2pad: can't allocate memory\n");
 		return -ENOMEM;
 	}
+	init_flags |= INIT_BUF;
 
 	for (i = 0; i < MAXNPADS; i++) {
 		/* 
@@ -769,14 +775,14 @@ int ps2pad_init(void)
 		res = ps2padlib_PortOpen(port, slot,
 				     (void *)ps2pad_pads[ps2pad_npads].dmabuf);
 		if (res == 1) {
-			DPRINT("port%d  slot%d\n", port, slot);
-			ps2pad_pads[ps2pad_npads].port = port;
-			ps2pad_pads[ps2pad_npads].slot = slot;
-			ps2pad_npads++;
 			if (MAXNPADS <= ps2pad_npads) {
 				printk(KERN_WARNING "ps2pad: too many pads\n");
 				break;
 			}
+			DPRINT("port%d  slot%d\n", port, slot);
+			ps2pad_pads[ps2pad_npads].port = port;
+			ps2pad_pads[ps2pad_npads].slot = slot;
+			ps2pad_npads++;
 		}
 	    }
 	}
@@ -798,28 +804,18 @@ int ps2pad_init(void)
 	}
 	if (ps2pad_major == 0)
 		ps2pad_major = res;
+	init_flags |= INIT_DEV;
 
 #ifdef CONFIG_PROC_FS
-	proc_register(&proc_root, &ps2pad_proc_de);
-#endif
-
-#if defined(CONFIG_JOYSTICK) || defined(CONFIG_JOYSTICK_MODULE)
-	ps2pad_js_init();
+	create_proc_read_entry("ps2pad", 0, 0, ps2pad_read_proc, NULL);
+	init_flags |= INIT_PROC;
 #endif
 
 	return( 0 );
 }
 
-#ifdef MODULE
-int
-init_module(void)
-{
-	DPRINT("load\n");
-	return ps2pad_init();
-}
-
 void
-cleanup_module(void)
+ps2pad_cleanup(void)
 {
 #ifndef PS2PAD_NOPORTCLOSE
 	int res, i;
@@ -828,29 +824,42 @@ cleanup_module(void)
 	DPRINT("unload\n");
 
 #ifndef PS2PAD_NOPORTCLOSE
-	for (i = 0; i < ps2pad_npads; i++) {
-		res = ps2padlib_PortClose(ps2pad_pads[i].port,
-				      ps2pad_pads[i].slot);
-		if (res != 1) {
-			printk(KERN_WARNING "ps2pad: failed to close\n");
+	if (init_flags & INIT_LIB) {
+		for (i = 0; i < ps2pad_npads; i++) {
+			res = ps2padlib_PortClose(ps2pad_pads[i].port,
+					      ps2pad_pads[i].slot);
+			if (res != 1) {
+				printk(KERN_WARNING "ps2pad: failed to close\n");
+			}
 		}
 	}
 #endif
 
-#if defined(CONFIG_JOYSTICK) || defined(CONFIG_JOYSTICK_MODULE)
-	ps2pad_js_quit();
-#endif
-
-	if (unregister_chrdev(ps2pad_major, "ps2pad") < 0) {
+	if ((init_flags & INIT_DEV) &&
+	    unregister_chrdev(ps2pad_major, "ps2pad") < 0) {
 		printk(KERN_WARNING "ps2pad: unregister_chrdev() error\n");
 	}
+	init_flags &= ~INIT_DEV;
 
 #ifdef CONFIG_PROC_FS
-	proc_unregister(&proc_root, ps2pad_proc_de.low_ino);
+	if (init_flags & INIT_PROC)
+		remove_proc_entry("ps2pad", NULL);
+	init_flags &= ~INIT_PROC;
 #endif
 
-	if (ps2padlib_End() != 1) {
+	if ((init_flags & INIT_LIB) && ps2padlib_End() != 1) {
 		printk(KERN_WARNING "ps2pad: failed to finalize\n");
 	}
+	init_flags &= ~INIT_LIB;
+
+	if (init_flags & INIT_BUF)
+		kfree(dmabuf);
+	init_flags &= ~INIT_BUF;
 }
-#endif /* MODULE */
+
+module_init(ps2pad_init);
+module_exit(ps2pad_cleanup);
+
+MODULE_AUTHOR("Sony Computer Entertainment Inc.");
+MODULE_DESCRIPTION("PlayStation 2 game controller driver");
+MODULE_LICENSE("GPL");

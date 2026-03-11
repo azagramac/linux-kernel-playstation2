@@ -1,3 +1,4 @@
+/* SCEI_SYM_OWNER */
 /*
  *  PlayStation 2 DMA packet utility
  *
@@ -7,12 +8,22 @@
  *  Public License Version 2. See the file "COPYING" in the main
  *  directory of this archive for more details.
  *
- * $Id: sifutil.h,v 1.4.6.1 2001/09/19 10:09:31 takemura Exp $
+ * $Id: sifutil.h,v 1.1.2.1 2002/04/15 04:52:13 takemura Exp $
  */
+
+#ifdef __KERNEL__
+#define PS2SIF_ALLOC_PRINT(fmt, args...) \
+	printk(fmt, ## args)
+#else
+#ifndef PS2SIF_ALLOC_PRINT
+#define PS2SIF_ALLOC_PRINT(fmt, args...) \
+	fprintf(stderr, fmt, ## args)
+#endif
+#endif
 
 #ifdef PS2SIF_ALLOC_DEBUG
 #define PS2SIF_ALLOC_DPRINT(fmt, args...) \
-	printk(KERN_CRIT "ps2sif_alloc: " fmt, ## args)
+	PS2SIF_ALLOC_PRINT("ps2sif_alloc: " fmt, ## args)
 #else
 #define PS2SIF_ALLOC_DPRINT(fmt, args...)
 #endif
@@ -31,10 +42,10 @@
     } while (0)
 #define PS2SIF_ALLOC_END(fmt, args...) \
       if (limit < sif_alloc_ptr - sif_alloc_base) { \
-        printk(KERN_CRIT "*********************************\n"); \
-        printk(KERN_CRIT "PS2SIF_ALLOC overrun %dbytes\n", \
+        PS2SIF_ALLOC_PRINT("*********************************\n"); \
+        PS2SIF_ALLOC_PRINT("PS2SIF_ALLOC overrun %dbytes\n", \
 	       sif_alloc_ptr - sif_alloc_base - limit); \
-        printk(KERN_CRIT fmt, ## args); \
-        printk(KERN_CRIT "*********************************\n"); \
+        PS2SIF_ALLOC_PRINT(fmt, ## args); \
+        PS2SIF_ALLOC_PRINT("*********************************\n"); \
       } \
     }

@@ -12,11 +12,11 @@
  * driver probes: io: 0x360,0x300,0x320,0x340 / dma: 3,5,6,7
  *
  * This is an extension to the Linux operating system, and is covered by the
- * same Gnu Public License that covers the Linux-kernel.
+ * same GNU General Public License that covers the Linux-kernel.
  *
  * comments/bugs/suggestions can be sent to:
  *   Michael Hipp
- *   email: Michael.Hipp@student.uni-tuebingen.de
+ *   email: hippm@informatik.uni-tuebingen.de
  *
  * sources:
  *   some things are from the 'ni6510-packet-driver for dos by Russ Nelson'
@@ -45,6 +45,7 @@
  */
 
 /*
+ * 99.Jun.8: added support for /proc/net/dev byte count for xosview (HK)
  * 96.Sept.29: virt_to_bus stuff added for new memory modell
  * 96.April.29: Added Harald Koenig's Patches (MH)
  * 96.April.13: enhanced error handling .. more tests (MH)
@@ -66,7 +67,7 @@
 #include <linux/ptrace.h>
 #include <linux/errno.h>
 #include <linux/ioport.h>
-#include <linux/malloc.h>
+#include <linux/slab.h>
 #include <linux/interrupt.h>
 #include <linux/delay.h>
 #include <linux/init.h>
@@ -219,19 +220,20 @@ struct priv
 	int features;
 };
 
-static int  ni65_probe1(struct device *dev,int);
+static int  ni65_probe1(struct net_device *dev,int);
 static void ni65_interrupt(int irq, void * dev_id, struct pt_regs *regs);
-static void ni65_recv_intr(struct device *dev,int);
-static void ni65_xmit_intr(struct device *dev,int);
-static int  ni65_open(struct device *dev);
-static int  ni65_lance_reinit(struct device *dev);
+static void ni65_recv_intr(struct net_device *dev,int);
+static void ni65_xmit_intr(struct net_device *dev,int);
+static int  ni65_open(struct net_device *dev);
+static int  ni65_lance_reinit(struct net_device *dev);
 static void ni65_init_lance(struct priv *p,unsigned char*,int,int);
-static int  ni65_send_packet(struct sk_buff *skb, struct device *dev);
-static int  ni65_close(struct device *dev);
-static int  ni65_alloc_buffer(struct device *dev);
+static int  ni65_send_packet(struct sk_buff *skb, struct net_device *dev);
+static void  ni65_timeout(struct net_device *dev);
+static int  ni65_close(struct net_device *dev);
+static int  ni65_alloc_buffer(struct net_device *dev);
 static void ni65_free_buffer(struct priv *p);
-static struct net_device_stats *ni65_get_stats(struct device *);
-static void set_multicast_list(struct device *dev);
+static struct net_device_stats *ni65_get_stats(struct net_device *);
+static void set_multicast_list(struct net_device *dev);
 
 static int irqtab[] __initdata = { 9,12,15,5 }; /* irq config-translate */
 static int dmatab[] __initdata = { 0,3,5,6,7 }; /* dma config-translate and autodetect */
@@ -264,7 +266,7 @@ static void ni65_set_performance(struct priv *p)
 /*
  * open interface (up)
  */
-static int ni65_open(struct device *dev)
+static int ni65_open(struct net_device *dev)
 {
 	struct priv *p = (struct priv *) dev->priv;
 	int irqval = request_irq(dev->irq, &ni65_interrupt,0,
@@ -277,16 +279,13 @@ static int ni65_open(struct device *dev)
 
 	if(ni65_lance_reinit(dev))
 	{
-		dev->tbusy     = 0;
-		dev->interrupt = 0;
-		dev->start     = 1;
+		netif_start_queue(dev);
 		MOD_INC_USE_COUNT;
 		return 0;
 	}
 	else
 	{
 		free_irq(dev->irq,dev);
-		dev->start = 0;
 		return -EAGAIN;
 	}
 }
@@ -294,10 +293,12 @@ static int ni65_open(struct device *dev)
 /*
  * close interface (down)
  */
-static int ni65_close(struct device *dev)
+static int ni65_close(struct net_device *dev)
 {
 	struct priv *p = (struct priv *) dev->priv;
 
+	netif_stop_queue(dev);
+	
 	outw(inw(PORT+L_RESET),PORT+L_RESET); /* that's the hard way */
 
 #ifdef XMT_VIA_SKB
@@ -313,8 +314,6 @@ static int ni65_close(struct device *dev)
 	}
 #endif
 	free_irq(dev->irq,dev);
-	dev->tbusy = 1;
-	dev->start = 0;
 	MOD_DEC_USE_COUNT;
 	return 0;
 }
@@ -325,7 +324,7 @@ static int ni65_close(struct device *dev)
 #ifdef MODULE
 static
 #endif
-__initfunc(int ni65_probe(struct device *dev))
+int __init ni65_probe(struct net_device *dev)
 {
 	int *port;
 	static int ports[] = {0x360,0x300,0x320,0x340, 0};
@@ -347,7 +346,7 @@ __initfunc(int ni65_probe(struct device *dev))
 /*
  * this is the real card probe ..
  */
-__initfunc(static int ni65_probe1(struct device *dev,int ioaddr))
+static int __init ni65_probe1(struct net_device *dev,int ioaddr)
 {
 	int i,j;
 	struct priv *p;
@@ -481,14 +480,12 @@ __initfunc(static int ni65_probe1(struct device *dev,int ioaddr))
 	dev->open		= ni65_open;
 	dev->stop		= ni65_close;
 	dev->hard_start_xmit	= ni65_send_packet;
+	dev->tx_timeout		= ni65_timeout;
+	dev->watchdog_timeo	= HZ/2;
 	dev->get_stats		= ni65_get_stats;
 	dev->set_multicast_list = set_multicast_list;
 
 	ether_setup(dev);
-
-	dev->interrupt		= 0;
-	dev->tbusy		= 0;
-	dev->start		= 0;
 
 	return 0; /* everything is OK */
 }
@@ -530,7 +527,7 @@ static void ni65_init_lance(struct priv *p,unsigned char *daddr,int filter,int m
 /*
  * allocate memory area and check the 16MB border
  */
-static void *ni65_alloc_mem(struct device *dev,char *what,int size,int type)
+static void *ni65_alloc_mem(struct net_device *dev,char *what,int size,int type)
 {
 	struct sk_buff *skb=NULL;
 	unsigned char *ptr;
@@ -568,7 +565,7 @@ static void *ni65_alloc_mem(struct device *dev,char *what,int size,int type)
 /*
  * allocate all memory structures .. send/recv buffers etc ...
  */
-static int ni65_alloc_buffer(struct device *dev)
+static int ni65_alloc_buffer(struct net_device *dev)
 {
 	unsigned char *ptr;
 	struct priv *p;
@@ -654,7 +651,7 @@ static void ni65_free_buffer(struct priv *p)
 /*
  * stop and (re)start lance .. e.g after an error
  */
-static void ni65_stop_start(struct device *dev,struct priv *p)
+static void ni65_stop_start(struct net_device *dev,struct priv *p)
 {
 	int csr0 = CSR0_INEA;
 
@@ -713,7 +710,8 @@ static void ni65_stop_start(struct device *dev,struct priv *p)
 		}
 		p->rmdnum = p->tmdlast = 0;
 		if(!p->lock)
-			dev->tbusy = (p->tmdnum || !p->xmit_queued) ? 0 : 1;
+			if (p->tmdnum || !p->xmit_queued)
+				netif_wake_queue(dev);
 		dev->trans_start = jiffies;
 	}
 	else
@@ -723,7 +721,7 @@ static void ni65_stop_start(struct device *dev,struct priv *p)
 /*
  * init lance (write init-values .. init-buffers) (open-helper)
  */
-static int ni65_lance_reinit(struct device *dev)
+static int ni65_lance_reinit(struct net_device *dev)
 {
 	 int i;
 	 struct priv *p = (struct priv *) dev->priv;
@@ -807,20 +805,11 @@ static int ni65_lance_reinit(struct device *dev)
  */
 static void ni65_interrupt(int irq, void * dev_id, struct pt_regs * regs)
 {
-	int csr0;
-	struct device *dev = dev_id;
+	int csr0 = 0;
+	struct net_device *dev = dev_id;
 	struct priv *p;
 	int bcnt = 32;
 
-	if (dev == NULL) {
-		printk (KERN_ERR "ni65_interrupt(): irq %d for unknown device.\n", irq);
-		return;
-	}
-
-	if(test_and_set_bit(0,(int *) &dev->interrupt)) {
-		printk("ni65: oops .. interrupt while proceeding interrupt\n");
-		return;
-	}
 	p = (struct priv *) dev->priv;
 
 	while(--bcnt) {
@@ -915,8 +904,6 @@ static void ni65_interrupt(int irq, void * dev_id, struct pt_regs * regs)
 	else
 		writedatareg(CSR0_INEA);
 
-	dev->interrupt = 0;
-
 	return;
 }
 
@@ -924,7 +911,7 @@ static void ni65_interrupt(int irq, void * dev_id, struct pt_regs * regs)
  * We have received an Xmit-Interrupt ..
  * send a new packet if necessary
  */
-static void ni65_xmit_intr(struct device *dev,int csr0)
+static void ni65_xmit_intr(struct net_device *dev,int csr0)
 {
 	struct priv *p = (struct priv *) dev->priv;
 
@@ -966,12 +953,14 @@ static void ni65_xmit_intr(struct device *dev,int csr0)
 				p->stats.tx_errors++;
 			tmdp->status2 = 0;
 		}
-		else
+		else {
+			p->stats.tx_bytes -= (short)(tmdp->blen);
 			p->stats.tx_packets++;
+		}
 
 #ifdef XMT_VIA_SKB
 		if(p->tmd_skb[p->tmdlast]) {
-			 dev_kfree_skb(p->tmd_skb[p->tmdlast]);
+			 dev_kfree_skb_irq(p->tmd_skb[p->tmdlast]);
 			 p->tmd_skb[p->tmdlast] = NULL;
 		}
 #endif
@@ -980,14 +969,13 @@ static void ni65_xmit_intr(struct device *dev,int csr0)
 		if(p->tmdlast == p->tmdnum)
 			p->xmit_queued = 0;
 	}
-	dev->tbusy = 0;
-	mark_bh(NET_BH);
+	netif_wake_queue(dev);
 }
 
 /*
  * We have received a packet
  */
-static void ni65_recv_intr(struct device *dev,int csr0)
+static void ni65_recv_intr(struct net_device *dev,int csr0)
 {
 	struct rmd *rmdp;
 	int rmdstat,len;
@@ -1054,8 +1042,10 @@ static void ni65_recv_intr(struct device *dev,int csr0)
 				eth_copy_and_sum(skb, (unsigned char *) p->recvbounce[p->rmdnum],len,0);
 #endif
 				p->stats.rx_packets++;
+				p->stats.rx_bytes += len;
 				skb->protocol=eth_type_trans(skb,dev);
 				netif_rx(skb);
+				dev->last_rx = jiffies;
 			}
 			else
 			{
@@ -1078,32 +1068,31 @@ static void ni65_recv_intr(struct device *dev,int csr0)
 /*
  * kick xmitter ..
  */
-static int ni65_send_packet(struct sk_buff *skb, struct device *dev)
+ 
+static void ni65_timeout(struct net_device *dev)
+{
+	int i;
+	struct priv *p = (struct priv *) dev->priv;
+
+	printk(KERN_ERR "%s: xmitter timed out, try to restart!\n",dev->name);
+	for(i=0;i<TMDNUM;i++)
+		printk("%02x ",p->tmdhead[i].u.s.status);
+	printk("\n");
+	ni65_lance_reinit(dev);
+	dev->trans_start = jiffies;
+	netif_wake_queue(dev);
+}
+
+/*
+ *	Send a packet
+ */
+
+static int ni65_send_packet(struct sk_buff *skb, struct net_device *dev)
 {
 	struct priv *p = (struct priv *) dev->priv;
 
-	if(dev->tbusy)
-	{
-		int tickssofar = jiffies - dev->trans_start;
-		if (tickssofar < 50)
-			return 1;
-
-		printk(KERN_ERR "%s: xmitter timed out, try to restart!\n",dev->name);
-		{
-			int i;
-			for(i=0;i<TMDNUM;i++)
-				printk("%02x ",p->tmdhead[i].u.s.status);
-			printk("\n");
-		}
-		ni65_lance_reinit(dev);
-		dev->tbusy=0;
-		dev->trans_start = jiffies;
-	}
-
-	if (test_and_set_bit(0, (void*)&dev->tbusy) != 0) {
-		 printk(KERN_ERR "%s: Transmitter access conflict.\n", dev->name);
-		 return 1;
-	}
+	netif_stop_queue(dev);
+	
 	if (test_and_set_bit(0, (void*)&p->lock)) {
 		printk(KERN_ERR "%s: Queue was locked.\n", dev->name);
 		return 1;
@@ -1148,7 +1137,9 @@ static int ni65_send_packet(struct sk_buff *skb, struct device *dev)
 		p->xmit_queued = 1;
 		p->tmdnum = (p->tmdnum + 1) & (TMDNUM-1);
 
-		dev->tbusy = (p->tmdnum == p->tmdlast) ? 1 : 0;
+		if(p->tmdnum != p->tmdlast)
+			netif_wake_queue(dev);
+			
 		p->lock = 0;
 		dev->trans_start = jiffies;
 
@@ -1158,7 +1149,7 @@ static int ni65_send_packet(struct sk_buff *skb, struct device *dev)
 	return 0;
 }
 
-static struct net_device_stats *ni65_get_stats(struct device *dev)
+static struct net_device_stats *ni65_get_stats(struct net_device *dev)
 {
 
 #if 0
@@ -1175,30 +1166,27 @@ static struct net_device_stats *ni65_get_stats(struct device *dev)
 	return &((struct priv *) dev->priv)->stats;
 }
 
-static void set_multicast_list(struct device *dev)
+static void set_multicast_list(struct net_device *dev)
 {
 	if(!ni65_lance_reinit(dev))
 		printk(KERN_ERR "%s: Can't switch card into MC mode!\n",dev->name);
-	dev->tbusy = 0;
+	netif_wake_queue(dev);
 }
 
 #ifdef MODULE
-static char devicename[9] = { 0, };
-
-static struct device dev_ni65 = {
-	devicename,	/* "ni6510": device name inserted by net_init.c */
-	0, 0, 0, 0,
-	0x360, 9,	 /* I/O address, IRQ */
-	0, 0, 0, NULL, ni65_probe };
+static struct net_device dev_ni65 = { base_addr: 0x360, irq: 9, init: ni65_probe };
 
 /* set: io,irq,dma or set it when calling insmod */
-static int irq=0;
-static int io=0;
-static int dma=0;
+static int irq;
+static int io;
+static int dma;
 
 MODULE_PARM(irq, "i");
 MODULE_PARM(io, "i");
 MODULE_PARM(dma, "i");
+MODULE_PARM_DESC(irq, "ni6510 IRQ number (ignored for some cards)");
+MODULE_PARM_DESC(io, "ni6510 I/O base address");
+MODULE_PARM_DESC(dma, "ni6510 ISA DMA channel (ignored for some cards)");
 
 int init_module(void)
 {
@@ -1226,6 +1214,7 @@ void cleanup_module(void)
 	dev_ni65.priv = NULL;
 }
 #endif /* MODULE */
+MODULE_LICENSE("GPL");
 
 /*
  * END of ni65.c

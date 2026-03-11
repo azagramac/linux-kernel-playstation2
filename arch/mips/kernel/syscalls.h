@@ -1,10 +1,9 @@
-/* $Id: syscalls.h,v 1.15 1998/09/19 19:16:17 ralf Exp $
- *
+/*
  * This file is subject to the terms and conditions of the GNU General Public
  * License.  See the file "COPYING" in the main directory of this archive
  * for more details.
  *
- * Copyright (C) 1995, 1996, 1997, 1998 by Ralf Baechle
+ * Copyright (C) 1995, 96, 97, 98, 99, 2000 by Ralf Baechle
  */
 
 /*
@@ -105,7 +104,7 @@ SYS(sys_uselib, 1)
 SYS(sys_swapon, 2)
 SYS(sys_reboot, 3)
 SYS(old_readdir, 3)
-SYS(sys_mmap, 6)				/* 4090 */
+SYS(old_mmap, 6)				/* 4090 */
 SYS(sys_munmap, 2)
 SYS(sys_truncate, 2)
 SYS(sys_ftruncate, 2)
@@ -127,8 +126,8 @@ SYS(sys_newfstat, 2)
 SYS(sys_uname, 1)
 SYS(sys_iopl, 0)	/* Well, actually 17 args ... */				/* 4110 */
 SYS(sys_vhangup, 0)
-SYS(sys_idle, 0)
-SYS(sys_vfork, 0)       /* was vm86 */
+SYS(sys_ni_syscall, 0)	/* was sys_idle() */
+SYS(sys_vm86, 1)
 SYS(sys_wait4, 4)
 SYS(sys_swapoff, 1)				/* 4115 */
 SYS(sys_sysinfo, 1)
@@ -214,14 +213,40 @@ SYS(sys_rt_sigprocmask, 4)			/* 4195 */
 SYS(sys_rt_sigpending, 2)
 SYS(sys_rt_sigtimedwait, 4)
 SYS(sys_rt_sigqueueinfo, 3)
-SYS(sys_rt_sigsuspend, 2)
-SYS(sys_pread, 4)				/* 4200 */
-SYS(sys_pwrite, 4)
+SYS(sys_rt_sigsuspend, 0)
+SYS(sys_pread, 6)				/* 4200 */
+SYS(sys_pwrite, 6)
 SYS(sys_chown, 3)
 SYS(sys_getcwd, 2)
 SYS(sys_capget, 2)
 SYS(sys_capset, 2)				/* 4205 */
-SYS(sys_sigaltstack, 2)
+SYS(sys_sigaltstack, 0)
 SYS(sys_sendfile, 3)
 SYS(sys_ni_syscall, 0)
 SYS(sys_ni_syscall, 0)
+SYS(sys_mmap2, 6)				/* 4210 */
+SYS(sys_truncate64, 2)
+SYS(sys_ftruncate64, 2)
+SYS(sys_stat64, 2)
+SYS(sys_lstat64, 2)
+SYS(sys_fstat64, 2)				/* 4215 */
+SYS(sys_pivot_root, 2)
+SYS(sys_mincore, 3)
+SYS(sys_madvise, 3)
+SYS(sys_getdents64, 3)
+SYS(sys_fcntl64, 3)				/* 4220 */
+SYS(sys_ni_syscall, 0)				/* Reserved for Security */
+SYS(sys_gettid, 0)
+SYS(sys_readahead, 5)
+SYS(sys_setxattr, 5)
+SYS(sys_lsetxattr, 5)				/* 4225 */
+SYS(sys_fsetxattr, 5)
+SYS(sys_getxattr, 4)
+SYS(sys_lgetxattr, 4)
+SYS(sys_fgetxattr, 4)
+SYS(sys_listxattr, 3)				/* 4230 */
+SYS(sys_llistxattr, 3)
+SYS(sys_flistxattr, 3)
+SYS(sys_removexattr, 2)
+SYS(sys_lremovexattr, 2)
+SYS(sys_fremovexattr, 2)			/* 4235 */

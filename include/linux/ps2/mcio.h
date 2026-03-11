@@ -1,9 +1,20 @@
+/*
+ *  PlayStation 2 Memory Card driver
+ *
+ *        Copyright (C) 2000-2002  Sony Computer Entertainment Inc.
+ *
+ *  This file is subject to the terms and conditions of the GNU General
+ *  Public License Version 2. See the file "COPYING" in the main
+ *  directory of this archive for more details.
+ *
+ * $Id: mcio.h,v 1.1.2.1 2002/05/22 05:08:13 takemura Exp $
+ */
 #ifndef _PS2MCIO_H_
 #define _PS2MCIO_H_
 
 #define PS2MC_NAME_MAX	31
 #define PS2MC_PATH_MAX	1023
-#define PS2MC_BASEDIR	""
+#define PS2MC_BASEDIR	"BWLINUX"
 
 #define PS2MC_INVALIDPORTSLOT	-1
 #define PS2MC_TYPE_EMPTY	0
@@ -74,6 +85,7 @@ int ps2mc_mkdir(int, const char *);
 int ps2mc_rename(int, const char *, char *);
 int ps2mc_delete(int, const char *);
 int ps2mc_checkdev(kdev_t dev);
+char *ps2mc_terminate_name(char[PS2MC_NAME_MAX+1], const char *, int);
 #endif /* __KERNEL__ */
 
 #define	PS2MC_IOCTL	'm'
@@ -84,5 +96,6 @@ int ps2mc_checkdev(kdev_t dev);
 #define	PS2MC_IOCWRITE			_IOWR(PS2MC_IOCTL, 4, struct ps2mc_arg)
 #define	PS2MC_IOCREAD			_IOWR(PS2MC_IOCTL, 5, struct ps2mc_arg)
 #define PS2MC_IOCNOTIFY			_IO(PS2MC_IOCTL, 6)
+#define PS2MC_CALL			_IO(PS2MC_IOCTL, 7)
 
 #endif /* _PS2MCIO_H_ */

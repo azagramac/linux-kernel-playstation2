@@ -1,10 +1,10 @@
-/* $Id: syscall.c,v 1.10 1999/02/15 02:16:52 ralf Exp $
- *
+/*
  * This file is subject to the terms and conditions of the GNU General Public
  * License.  See the file "COPYING" in the main directory of this archive
  * for more details.
  *
- * Copyright (C) 1995 - 1999 by Ralf Baechle
+ * Copyright (C) 1995 - 2000 by Ralf Baechle
+ * Copyright (C) 2000 Silicon Graphics, Inc.
  *
  * TODO:  Implement the compatibility syscalls.
  *        Don't waste that much memory for empty entries in the syscall
@@ -21,6 +21,7 @@
 #include <linux/mman.h>
 #include <linux/sched.h>
 #include <linux/file.h>
+#include <linux/slab.h>
 #include <linux/utsname.h>
 #include <linux/unistd.h>
 #include <asm/branch.h>
@@ -42,7 +43,6 @@ asmlinkage int sys_pipe(struct pt_regs regs)
 	int fd[2];
 	int error, res;
 
-	lock_kernel();
 	error = do_pipe(fd);
 	if (error) {
 		res = error;
@@ -51,108 +51,78 @@ asmlinkage int sys_pipe(struct pt_regs regs)
 	set_gpreg(&regs, 3, fd[1]);
 	res = fd[0];
 out:
-	unlock_kernel();
 	return res;
 }
 
-asmlinkage unsigned long sys_mmap(unsigned long addr, size_t len, int prot,
-                                  int flags, int fd, off_t offset)
+/* common code for old and new mmaps */
+static inline long
+do_mmap2(unsigned long addr, unsigned long len, unsigned long prot,
+        unsigned long flags, unsigned long fd, unsigned long pgoff)
 {
+	int error = -EBADF;
 	struct file * file = NULL;
-	unsigned long error = -EFAULT;
 
-	lock_kernel();
+	flags &= ~(MAP_EXECUTABLE | MAP_DENYWRITE);
 	if (!(flags & MAP_ANONYMOUS)) {
-		error = -EBADF;
 		file = fget(fd);
 		if (!file)
 			goto out;
 	}
-        flags &= ~(MAP_EXECUTABLE | MAP_DENYWRITE);
-        error = do_mmap(file, addr, len, prot, flags, offset);
-        if (file)
-                fput(file);
+
+	down_write(&current->mm->mmap_sem);
+	error = do_mmap_pgoff(file, addr, len, prot, flags, pgoff);
+	up_write(&current->mm->mmap_sem);
+
+	if (file)
+		fput(file);
 out:
-	unlock_kernel();
 	return error;
 }
 
-asmlinkage int sys_idle(void)
+asmlinkage unsigned long old_mmap(unsigned long addr, size_t len, int prot,
+                                  int flags, int fd, off_t offset)
 {
-	unsigned long start_idle = 0;
+	int result;
 
-	if (current->pid != 0)
-		return -EPERM;
+	result = -EINVAL;
+	if (offset & ~PAGE_MASK)
+		goto out;
 
-	/* endless idle loop with no priority at all */
-	current->priority = 0;
-	current->counter = 0;
-	for (;;) {
-		/*
-		 * R4[36]00 have wait, R4[04]00 don't.
-		 * FIXME: We should save power by reducing the clock where
-		 *        possible.  Thiss will cut down the power consuption
-		 *        of R4200 systems to about 1/16th of normal, the
-		 *        same for logic clocked with the processor generated
-		 *        clocks.
-		 */
-		if (!start_idle) {
-			check_pgt_cache();
-			start_idle = jiffies;
-		}
-		if (wait_available && !current->need_resched)
-			__asm__(".set\tmips3\n\t"
-				"wait\n\t"
-				".set\tmips0");
-		run_task_queue(&tq_scheduler);
-		if (current->need_resched)
-			start_idle = 0;
-		schedule();
-	}
+	result = do_mmap2(addr, len, prot, flags, fd, offset >> PAGE_SHIFT);
 
-	return 0;
+out:
+	return result;
 }
 
-asmlinkage int sys_fork(struct pt_regs regs)
+asmlinkage long
+sys_mmap2(unsigned long addr, unsigned long len, unsigned long prot,
+          unsigned long flags, unsigned long fd, unsigned long pgoff)
+{
+	return do_mmap2(addr, len, prot, flags, fd, pgoff);
+}
+
+save_static_function(sys_fork);
+static_unused int _sys_fork(struct pt_regs regs)
 {
 	int res;
 
-	save_static(&regs);
-	res = do_fork(SIGCHLD, get_gpreg(&regs, 29), &regs);
+	res = do_fork(SIGCHLD, get_gpreg(&regs, 29), &regs, 0);
 	return res;
 }
 
-asmlinkage int sys_clone(struct pt_regs regs)
+
+save_static_function(sys_clone);
+static_unused int _sys_clone(struct pt_regs regs)
 {
 	unsigned long clone_flags;
 	unsigned long newsp;
 	int res;
 
-	save_static(&regs);
 	clone_flags = get_gpreg(&regs, 4);
 	newsp = get_gpreg(&regs, 5);
 	if (!newsp)
 		newsp = get_gpreg(&regs, 29);
-	res = do_fork(clone_flags, newsp, &regs);
-	return res;
-}
-
-/*
- * This is trivial, and on the face of it looks like it
- * could equally well be done in user mode.
- *
- * Not so, for quite unobvious reasons - register pressure.
- * In user mode vfork() cannot have a stack frame, and if
- * done by calling the "clone()" system call directly, you
- * do not have enough call-clobbered registers to hold all
- * the information you need.
- */
-asmlinkage int sys_vfork(struct pt_regs regs)
-{
-	int res;
-
-	save_static(&regs);
-	res = do_fork(CLONE_VFORK | CLONE_VM | SIGCHLD, get_gpreg(&regs, 29), &regs);
+	res = do_fork(clone_flags, newsp, &regs, 0);
 	return res;
 }
 
@@ -164,17 +134,15 @@ asmlinkage int sys_execve(struct pt_regs regs)
 	int error;
 	char * filename;
 
-	lock_kernel();
-	filename = getname((char *) get_gpreg(&regs, 4));
+	filename = getname((char *) (long)get_gpreg(&regs, 4));
 	error = PTR_ERR(filename);
 	if (IS_ERR(filename))
 		goto out;
-	error = do_execve(filename, (char **) get_gpreg(&regs, 5),
-	                  (char **) get_gpreg(&regs, 6), &regs);
+	error = do_execve(filename, (char **) (long)get_gpreg(&regs, 5),
+	                  (char **) (long)get_gpreg(&regs, 6), &regs);
 	putname(filename);
 
 out:
-	unlock_kernel();
 	return error;
 }
 

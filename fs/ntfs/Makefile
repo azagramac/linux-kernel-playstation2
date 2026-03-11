@@ -1,9 +1,11 @@
 # Rules for making the NTFS driver
 
 O_TARGET := ntfs.o
-O_OBJS   := fs.o sysctl.o support.o util.o inode.o dir.o super.o attr.o
-M_OBJS   := $(O_TARGET)
-EXTRA_CFLAGS = -DNTFS_IN_LINUX_KERNEL -DNTFS_VERSION=\"990102\"
+
+obj-y   := fs.o sysctl.o support.o util.o inode.o dir.o super.o attr.o unistr.o
+obj-m   := $(O_TARGET)
+# New version format started 3 February 2001.
+EXTRA_CFLAGS = -DNTFS_VERSION=\"1.1.21\" #-DDEBUG
 
 include $(TOPDIR)/Rules.make
 

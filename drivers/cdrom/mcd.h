@@ -21,20 +21,6 @@
  *
  */
 
-/* *** change this to set the I/O port address */
-#define MCD_BASE_ADDR	        0x300
-
-/* *** change this to set the interrupt number */
-#define MCD_INTR_NR     11
-
-/* *** make the following line uncommented, if you're sure,
- * *** all configuration is done */
-
-/* #define I_WAS_HERE */
-
-
-
-
 /* Increase this if you get lots of timeouts */
 #define MCD_STATUS_DELAY	1000
 
@@ -84,16 +70,6 @@
 
 /* borrowed from hd.c */
 
-#define READ_DATA(port, buf, nr) \
-insb(port, buf, nr)
-
-#define SET_TIMER(func, jifs) \
-	((timer_table[MCD_TIMER].expires = jiffies + jifs), \
-	(timer_table[MCD_TIMER].fn = func), \
-	(timer_active |= 1<<MCD_TIMER))
-
-#define CLEAR_TIMER		timer_active &= ~(1<<MCD_TIMER)
-
 #define MAX_TRACKS		104
 
 struct msf {
@@ -122,7 +98,9 @@ struct mcd_Toc {
 	struct msf	diskTime;
 };
 
-#ifndef I_WAS_HERE
-#warning You have not edited mcd.h
-#warning Perhaps irq and i/o settings are wrong.
-#endif
+#define test1(x)
+#define test2(x)
+#define test3(x)
+#define test4(x)
+#define test5(x)
+

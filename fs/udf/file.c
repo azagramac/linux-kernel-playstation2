@@ -7,7 +7,7 @@
  * CONTACTS
  *  E-mail regarding any portion of the Linux UDF file system should be
  *  directed to the development team mailing list (run by majordomo):
- *    linux_udf@hootie.lvld.hp.com
+ *    linux_udf@hpesjro.fc.hp.com
  *
  * COPYRIGHT
  *  This file is distributed under the terms of the GNU General Public
@@ -38,154 +38,115 @@
 #include <linux/string.h> /* memset */
 #include <linux/errno.h>
 #include <linux/locks.h>
+#include <linux/smp_lock.h>
 
 #include "udf_i.h"
 #include "udf_sb.h"
 
-#define NBUF	32
-
-typedef void * poll_table; 
-
-/*
- * Make sure the offset never goes beyond the 32-bit mark..
- */
-static long long udf_file_llseek(struct file * file, long long offset, int origin)
+static int udf_adinicb_readpage(struct file *file, struct page * page)
 {
-	struct inode * inode = file->f_dentry->d_inode;
+	struct inode *inode = page->mapping->host;
 
-	switch (origin)
-	{
-		case 2:
-		{
-			offset += inode->i_size;
-			break;
-		}
-		case 1:
-		{
-			offset += file->f_pos;
-			break;
-		}
-	}
-#if BITS_PER_LONG < 64
-	if (((unsigned long long) offset >> 32) != 0)
-	{
-		return -EINVAL;
-	}
-#endif
-	if (offset != file->f_pos)
-	{
-		file->f_pos = offset;
-		file->f_reada = 0;
-		file->f_version = ++event;
-	}
-	return offset;
+	struct buffer_head *bh;
+	int block;
+	char *kaddr;
+
+	if (!PageLocked(page))
+		PAGE_BUG(page);
+
+	kaddr = kmap(page);
+	memset(kaddr, 0, PAGE_CACHE_SIZE);
+	block = udf_get_lb_pblock(inode->i_sb, UDF_I_LOCATION(inode), 0);
+	bh = bread (inode->i_dev, block, inode->i_sb->s_blocksize);
+	memcpy(kaddr, bh->b_data + udf_ext0_offset(inode), inode->i_size);
+	brelse(bh);
+	flush_dcache_page(page);
+	SetPageUptodate(page);
+	kunmap(page);
+	UnlockPage(page);
+	return 0;
 }
 
-static inline void remove_suid(struct inode * inode)
+static int udf_adinicb_writepage(struct page *page)
 {
-	unsigned int mode;
+	struct inode *inode = page->mapping->host;
 
-	/* set S_IGID if S_IXGRP is set, and always set S_ISUID */
-	mode = (inode->i_mode & S_IXGRP)*(S_ISGID/S_IXGRP) | S_ISUID;
+	struct buffer_head *bh;
+	int block;
+	char *kaddr;
 
-	/* was any of the uid bits set? */
-	mode &= inode->i_mode;
-	if (mode && !capable(CAP_FSETID))
-	{
-		inode->i_mode &= ~mode;
-		mark_inode_dirty(inode);
-	}
+	if (!PageLocked(page))
+		PAGE_BUG(page);
+
+	kaddr = kmap(page);
+	block = udf_get_lb_pblock(inode->i_sb, UDF_I_LOCATION(inode), 0);
+	bh = bread (inode->i_dev, block, inode->i_sb->s_blocksize);
+	memcpy(bh->b_data + udf_ext0_offset(inode), kaddr, inode->i_size);
+	mark_buffer_dirty(bh);
+	brelse(bh);
+	SetPageUptodate(page);
+	kunmap(page);
+	UnlockPage(page);
+	return 0;
 }
 
-static ssize_t udf_file_write(struct file * filp, const char * buf,
+static int udf_adinicb_prepare_write(struct file *file, struct page *page, unsigned offset, unsigned to)
+{
+	kmap(page);
+	return 0;
+}
+
+static int udf_adinicb_commit_write(struct file *file, struct page *page, unsigned offset, unsigned to)
+{
+	struct inode *inode = page->mapping->host;
+
+	struct buffer_head *bh;
+	int block;
+	char *kaddr = page_address(page);
+
+	block = udf_get_lb_pblock(inode->i_sb, UDF_I_LOCATION(inode), 0);
+	bh = bread (inode->i_dev, block, inode->i_sb->s_blocksize);
+	memcpy(bh->b_data + udf_file_entry_alloc_offset(inode) + offset,
+		kaddr + offset, to-offset);
+	mark_buffer_dirty(bh);
+	brelse(bh);
+	SetPageUptodate(page);
+	kunmap(page);
+	/* only one page here */
+	if (to > inode->i_size)
+		inode->i_size = to;
+	return 0;
+}
+
+struct address_space_operations udf_adinicb_aops = {
+	readpage:		udf_adinicb_readpage,
+	writepage:		udf_adinicb_writepage,
+	sync_page:		block_sync_page,
+	prepare_write:		udf_adinicb_prepare_write,
+	commit_write:		udf_adinicb_commit_write,
+};
+
+static ssize_t udf_file_write(struct file * file, const char * buf,
 	size_t count, loff_t *ppos)
 {
-	struct inode * inode = filp->f_dentry->d_inode;
-	off_t pos;
-	long block;
-	int offset;
-	int written, c;
-	struct buffer_head * bh, * bufferlist[NBUF];
-	struct super_block * sb;
-	int err;
-	int i, buffercount, write_error, new_buffer;
-	unsigned long limit;
-
-	/* POSIX: mtime/ctime may not change for 0 count */
-	if (!count)
-		return 0;
-	/* This makes the bounds-checking arithmetic later on much more
-	 * sane. */
-	write_error = buffercount = 0;
-	if (!inode)
-	{
-		printk("udf_file_write: inode = NULL\n");
-		return -EINVAL;
-	}
-	sb = inode->i_sb;
-	if (sb->s_flags & MS_RDONLY)
-	{
-		return -ENOSPC;
-	}
-
-	if (!S_ISREG(inode->i_mode))
-	{
-		udf_warning(sb, "udf_file_write", "mode = %07o", inode->i_mode);
-		return -EINVAL;
-	}
-	remove_suid(inode);
-
-	if (filp->f_flags & O_APPEND)
-		pos = inode->i_size;
-	else
-	{
-		pos = *ppos;
-		if (pos != *ppos)
-			return -EINVAL;
-	}
-
-#if BITS_PER_LONG < 64
-	/* If the fd's pos is already greater than or equal to the file
-	 * descriptor's offset maximum, then we need to return EFBIG for
-	 * any non-zero count (and we already tested for zero above). */
-	if (((off_t) pos) >= 0x7FFFFFFFUL)
-		return -EFBIG;
-
-	/* If we are about to overflow the maximum file size, we also
-	 * need to return the error, but only if no bytes can be written
-	 * successfully. */
-	if (((off_t) pos + count) > 0x7FFFFFFFUL)
-	{
-		count = 0x7FFFFFFFL - pos;
-		if (((ssize_t) count) < 0)
-			return -EFBIG;
-	}
-#endif
-
-	limit = current->rlim[RLIMIT_FSIZE].rlim_cur;
-	if (limit < RLIM_INFINITY)
-	{
-		if (((off_t) pos + count) >= limit)
-		{
-			count = limit - pos;
-			if (((ssize_t) count) <= 0)
-			{
-				send_sig(SIGXFSZ, current, 0);
-				return -EFBIG;
-			}
-		}
-	}
-
+	ssize_t retval;
+	struct inode *inode = file->f_dentry->d_inode;
+	int err, pos;
 
 	if (UDF_I_ALLOCTYPE(inode) == ICB_FLAG_AD_IN_ICB)
 	{
+		if (file->f_flags & O_APPEND)
+			pos = inode->i_size;
+		else
+			pos = *ppos;
+
 		if (inode->i_sb->s_blocksize < (udf_file_entry_alloc_offset(inode) +
 			pos + count))
 		{
 			udf_expand_file_adinicb(inode, pos + count, &err);
 			if (UDF_I_ALLOCTYPE(inode) == ICB_FLAG_AD_IN_ICB)
 			{
-				udf_debug("udf_expand_file_adinicb: err=%d\n", err);
+				udf_debug("udf_expand_adinicb: err=%d\n", err);
 				return err;
 			}
 		}
@@ -195,124 +156,17 @@ static ssize_t udf_file_write(struct file * filp, const char * buf,
 				UDF_I_LENALLOC(inode) = pos + count;
 			else
 				UDF_I_LENALLOC(inode) = inode->i_size;
-			pos += udf_file_entry_alloc_offset(inode);
 		}
 	}
 
-	if (filp->f_flags & O_SYNC)
-		; /* Do something */
-	block = pos >> sb->s_blocksize_bits;
-	offset = pos & (sb->s_blocksize - 1);
-	c = sb->s_blocksize - offset;
-	written = 0;
-	do
+	retval = generic_file_write(file, buf, count, ppos);
+
+	if (retval > 0)
 	{
-		bh = udf_getblk(inode, block, 1, &err);
-		if (!bh)
-		{
-			if (!written)
-				written = err;
-			break;
-		}
-		if (c > count)
-			c = count;
-
-		new_buffer = (!buffer_uptodate(bh) && !buffer_locked(bh) &&
-			c == sb->s_blocksize);
-
-		if (new_buffer)
-		{
-
-			set_bit(BH_Lock, &bh->b_state);
-			c -= copy_from_user(bh->b_data + offset, buf, c);
-			if (c != sb->s_blocksize)
-			{
-				c = 0;
-				unlock_buffer(bh);
-				brelse(bh);
-				if (!written)
-					written = -EFAULT;
-				break;
-			}
-			mark_buffer_uptodate(bh, 1);
-			unlock_buffer(bh);
-		}
-		else
-		{
-			if (!buffer_uptodate(bh))
-			{
-				ll_rw_block(READ, 1, &bh);
-				wait_on_buffer(bh);
-				if (!buffer_uptodate(bh))
-				{
-					brelse(bh);
-					if (!written)
-						written = -EIO;
-					break;
-				}
-			}
-			c -= copy_from_user(bh->b_data + offset, buf, c);
-		}
-		if (!c)
-		{
-			brelse(bh);
-			if (!written)
-				written = -EFAULT;
-			break;
-		}
-		mark_buffer_dirty(bh, 0);
-		update_vm_cache(inode, pos, bh->b_data + offset, c);
-		pos += c;
-		written += c;
-		buf += c;
-		count -= c;
-
-		if (filp->f_flags & O_SYNC)
-			bufferlist[buffercount++] = bh;
-		else
-			brelse(bh);
-		if (buffercount == NBUF)
-		{
-			ll_rw_block(WRITE, buffercount, bufferlist);
-			for (i=0; i<buffercount; i++)
-			{
-				wait_on_buffer(bufferlist[i]);
-				if (!buffer_uptodate(bufferlist[i]))
-					write_error = 1;
-				brelse(bufferlist[i]);
-			}
-			buffercount = 0;
-		}
-		if (write_error)
-			break;
-		block++;
-		offset = 0;
-		c = sb->s_blocksize;
-	} while (count);
-
-	if (buffercount)
-	{
-		ll_rw_block(WRITE, buffercount, bufferlist);
-		for (i=0; i<buffercount; i++)
-		{
-			wait_on_buffer(bufferlist[i]);
-			if (!buffer_uptodate(bufferlist[i]))
-				write_error = 1;
-			brelse(bufferlist[i]);
-		}
+		UDF_I_UCTIME(inode) = UDF_I_UMTIME(inode) = CURRENT_UTIME;
+		mark_inode_dirty(inode);
 	}
-	if (UDF_I_ALLOCTYPE(inode) == ICB_FLAG_AD_IN_ICB)
-		pos -= udf_file_entry_alloc_offset(inode);
-
-	if (pos > inode->i_size)
-		inode->i_size = pos;
-	if (filp->f_flags & O_SYNC)
-		; /* Do something */
-	inode->i_ctime = inode->i_mtime = CURRENT_TIME;
-	UDF_I_UCTIME(inode) = UDF_I_UMTIME(inode) = CURRENT_UTIME;
-	*ppos = pos;
-	mark_inode_dirty(inode);
-	return written;
+	return retval;
 }
 
 /*
@@ -326,7 +180,7 @@ static ssize_t udf_file_write(struct file * filp, const char * buf,
  *	available, and the ioctl cannot be handled without filesystem help.
  *
  *	sys_ioctl() handles these ioctls that apply only to regular files:
- *		FIBMAP [requires udf_bmap()], FIGETBSZ, FIONREAD
+ *		FIBMAP [requires udf_block_map()], FIGETBSZ, FIONREAD
  *	These ioctls are also handled by sys_ioctl():
  *		FIOCLEX, FIONCLEX, FIONBIO, FIOASYNC
  *	All other ioctls are passed to the filesystem.
@@ -352,9 +206,8 @@ static ssize_t udf_file_write(struct file * filp, const char * buf,
 int udf_ioctl(struct inode *inode, struct file *filp, unsigned int cmd,
 	unsigned long arg)
 {
-	int result = -1;
+	int result = -EINVAL;
 	struct buffer_head *bh = NULL;
-	Uint16 ident;
 	long_ad eaicb;
 	Uint8 *ea = NULL;
 
@@ -375,20 +228,31 @@ int udf_ioctl(struct inode *inode, struct file *filp, unsigned int cmd,
 	switch (cmd)
 	{
 		case UDF_GETVOLIDENT:
-			if ( (result == verify_area(VERIFY_WRITE, (char *)arg, 32)) == 0)
-				result = copy_to_user((char *)arg, UDF_SB_VOLIDENT(inode->i_sb), 32);
-			return result;
+			return copy_to_user((char *)arg,
+				UDF_SB_VOLIDENT(inode->i_sb), 32) ? -EFAULT : 0;
+		case UDF_RELOCATE_BLOCKS:
+		{
+			long old, new;
 
+			if (!capable(CAP_SYS_ADMIN)) return -EACCES;
+			if (get_user(old, (long *)arg)) return -EFAULT;
+			if ((result = udf_relocate_blocks(inode->i_sb,
+					old, &new)) == 0)
+				result = put_user(new, (long *)arg);
+
+			return result;
+		}
 	}
 
 	/* ok, we need to read the inode */
-	bh = udf_read_ptagged(inode->i_sb, UDF_I_LOCATION(inode), 0, &ident);
+	bh = udf_tread(inode->i_sb,
+		udf_get_lb_pblock(inode->i_sb, UDF_I_LOCATION(inode), 0),
+		inode->i_sb->s_blocksize);
 
-	if (!bh || (ident != TID_FILE_ENTRY && ident != TID_EXTENDED_FILE_ENTRY))
+	if (!bh)
 	{
-		udf_debug("bread failed (ino=%ld) or ident (%d) != TID_(EXTENDED_)FILE_ENTRY",
-			inode->i_ino, ident);
-		return -EFAULT;
+		udf_debug("bread failed (inode=%ld)\n", inode->i_ino);
+		return -EIO;
 	}
 
 	if (UDF_I_EXTENDED_FE(inode) == 0)
@@ -413,17 +277,12 @@ int udf_ioctl(struct inode *inode, struct file *filp, unsigned int cmd,
 	switch (cmd) 
 	{
 		case UDF_GETEASIZE:
-			if ( (result = verify_area(VERIFY_WRITE, (char *)arg, 4)) == 0) 
-				result = put_user(UDF_I_LENEATTR(inode), (int *)arg);
+			result = put_user(UDF_I_LENEATTR(inode), (int *)arg);
 			break;
 
 		case UDF_GETEABLOCK:
-			if ( (result = verify_area(VERIFY_WRITE, (char *)arg, UDF_I_LENEATTR(inode))) == 0) 
-				result = copy_to_user((char *)arg, ea, UDF_I_LENEATTR(inode));
-			break;
-
-		default:
-			udf_debug("ino=%ld, cmd=%d\n", inode->i_ino, cmd);
+			result = copy_to_user((char *)arg, ea,
+				UDF_I_LENEATTR(inode)) ? -EFAULT : 0;
 			break;
 	}
 
@@ -446,11 +305,14 @@ int udf_ioctl(struct inode *inode, struct file *filp, unsigned int cmd,
 static int udf_release_file(struct inode * inode, struct file * filp)
 {
 	if (filp->f_mode & FMODE_WRITE)
+	{
+		lock_kernel();
 		udf_discard_prealloc(inode);
+		unlock_kernel();
+	}
 	return 0;
 }
 
-#if BITS_PER_LONG < 64
 /*
  * udf_open_file
  *
@@ -459,82 +321,28 @@ static int udf_release_file(struct inode * inode, struct file * filp)
  *
  * DESCRIPTION
  *  Use this to disallow opening RW large files on 32 bit systems.
+ *  On 64 bit systems we force on O_LARGEFILE in sys_open.
  *
  * HISTORY
  *
  */
 static int udf_open_file(struct inode * inode, struct file * filp)
 {
-	if (inode->i_size == (Uint32)-1 && (filp->f_mode & FMODE_WRITE))
+	if ((inode->i_size & 0xFFFFFFFF80000000ULL) && !(filp->f_flags & O_LARGEFILE))
 		return -EFBIG;
 	return 0;
 }
-#endif
 
-static struct file_operations udf_file_operations = {
-	udf_file_llseek,		/* llseek */
-	generic_file_read,		/* read */
-	udf_file_write,			/* write */
-	NULL,					/* readdir */
-	NULL,					/* poll */
-	udf_ioctl,				/* ioctl */
-	generic_file_mmap,		/* mmap */
-#if BITS_PER_LONG == 64
-	NULL, 					/* open */
-#else
-	udf_open_file,			/* open */
-#endif
-	NULL,					/* flush */
-	udf_release_file,		/* release */
-	udf_sync_file,			/* fsync */
-	NULL,					/* fasync */
-	NULL,					/* check_media_change */
-	NULL,					/* revalidate */
-	NULL					/* lock */
+struct file_operations udf_file_operations = {
+	read:			generic_file_read,
+	ioctl:			udf_ioctl,
+	open:			udf_open_file,
+	mmap:			generic_file_mmap,
+	write:			udf_file_write,
+	release:		udf_release_file,
+	fsync:			udf_fsync_file,
 };
 
 struct inode_operations udf_file_inode_operations = {
-	&udf_file_operations,
-	NULL,					/* create */
-	NULL,					/* lookup */
-	NULL,					/* link */
-	NULL,					/* unlink */
-	NULL,					/* symlink */
-	NULL,					/* mkdir */
-	NULL,					/* rmdir */
-	NULL,					/* mknod */
-	NULL,					/* rename */
-	NULL,					/* readlink */
-	NULL,					/* follow_link */
-	generic_readpage,		/* readpage */
-	NULL,					/* writepage */
-	udf_bmap,				/* bmap */
-	udf_truncate,			/* truncate */
-	NULL,					/* permission */
-	NULL,					/* smap */
-	NULL,					/* updatepage */
-	NULL					/* revalidate */
-};
-
-struct inode_operations udf_file_inode_operations_adinicb = {
-	&udf_file_operations,
-	NULL,					/* create */
-	NULL,					/* lookup */
-	NULL,					/* link */
-	NULL,					/* unlink */
-	NULL,					/* symlink */
-	NULL,					/* mkdir */
-	NULL,					/* rmdir */
-	NULL,					/* mknod */
-	NULL,					/* rename */
-	NULL,					/* readlink */
-	NULL,					/* follow_link */
-	udf_readpage_adinicb,	/* readpage */
-	NULL,					/* writepage */
-	NULL,					/* bmap */
-	udf_truncate_adinicb,	/* truncate */
-	NULL,					/* permission */
-	NULL,					/* smap */
-	NULL,					/* updatepage */
-	NULL					/* revalidate */
+	truncate:		udf_truncate,
 };

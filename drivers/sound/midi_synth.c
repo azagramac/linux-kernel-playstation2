@@ -12,15 +12,12 @@
  */
 /*
  * Thomas Sailer   : ioctl code reworked (vmalloc/vfree removed)
+ * Andrew Veliath  : fixed running status in MIDI input state machine
  */
-#include <linux/config.h>
-
 #define USE_SEQ_MACROS
 #define USE_SIMPLE_MACROS
 
 #include "sound_config.h"
-
-#ifdef CONFIG_MIDI
 
 #define _MIDI_SYNTH_C_
 
@@ -31,9 +28,6 @@ static int      sysex_state[MAX_MIDI_DEV] =
 {0};
 static unsigned char prev_out_status[MAX_MIDI_DEV];
 
-#ifndef CONFIG_SEQUENCER
-#define STORE(cmd)
-#else
 #define STORE(cmd) \
 { \
   int len; \
@@ -41,7 +35,6 @@ static unsigned char prev_out_status[MAX_MIDI_DEV];
   cmd; \
   seq_input_event(obuf, len); \
 }
-#endif
 
 #define _seqbuf obuf
 #define _seqbufptr 0
@@ -83,7 +76,7 @@ do_midi_msg(int synthno, unsigned char *msg, int mlen)
 
 	  case 0xE0:
 		  STORE(SEQ_BENDER(synthno, msg[0] & 0x0f,
-			      (msg[1] % 0x7f) | ((msg[2] & 0x7f) << 7)));
+			      (msg[1] & 0x7f) | ((msg[2] & 0x7f) << 7)));
 		  break;
 
 	  default:
@@ -196,13 +189,19 @@ midi_synth_input(int orig_dev, unsigned char data)
 				      inc->m_left = len_tab[(data >> 4) - 8];
 				      inc->m_buf[0] = inc->m_prev_status = data;
 			      }
-		  } else if (inc->m_prev_status & 0x80)		/* Ignore if no previous status (yet) */
-		    {		/* Data byte (use running status) */
-			    inc->m_state = MST_DATA;
+		    } else if (inc->m_prev_status & 0x80) {
+			    /* Data byte (use running status) */
 			    inc->m_ptr = 2;
-			    inc->m_left = len_tab[(data >> 4) - 8] - 1;
-			    inc->m_buf[0] = inc->m_prev_status;
 			    inc->m_buf[1] = data;
+			    inc->m_buf[0] = inc->m_prev_status;
+			    inc->m_left = len_tab[(inc->m_buf[0] >> 4) - 8] - 1;
+			    if (inc->m_left > 0)
+				    inc->m_state = MST_DATA; /* Not done yet */
+			    else {
+				    inc->m_state = MST_INIT;
+				    do_midi_msg(dev, inc->m_buf, inc->m_ptr);
+				    inc->m_ptr = 0;
+			    }
 		    }
 		  break;	/* MST_INIT */
 
@@ -432,9 +431,6 @@ midi_synth_open(int dev, int mode)
 	if ((err = midi_devs[orig_dev]->open(orig_dev, mode,
 			       midi_synth_input, midi_synth_output)) < 0)
 		return err;
-#ifdef MODULE
-	MOD_INC_USE_COUNT;
-#endif
 	inc = &midi_devs[orig_dev]->in_info;
 
 	save_flags(flags);
@@ -462,9 +458,6 @@ midi_synth_close(int dev)
 	midi_devs[orig_dev]->outputc(orig_dev, 0xfe);
 
 	midi_devs[orig_dev]->close(orig_dev);
-#ifdef MODULE
-	MOD_DEC_USE_COUNT;
-#endif
 }
 
 void
@@ -702,6 +695,3 @@ midi_synth_send_sysex(int dev, unsigned char *bytes, int len)
 
 	return 0;
 }
-
-
-#endif

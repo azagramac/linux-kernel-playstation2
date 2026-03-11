@@ -5,16 +5,19 @@
  * License.  See the file "COPYING" in the main directory of this archive
  * for more details.
  *
- * Copyright (C) 1996, 1997 by Ralf Baechle
+ * Copyright (C) 1996, 97, 2000, 2001 by Ralf Baechle
+ * Copyright (C) 2001 MIPS Technologies, Inc.
  */
-#include <linux/autoconf.h>
 #include <linux/kernel.h>
 #include <linux/sched.h>
 #include <linux/signal.h>
 #include <asm/branch.h>
+#include <asm/cpu.h>
 #include <asm/inst.h>
 #include <asm/ptrace.h>
 #include <asm/uaccess.h>
+#include <asm/bootinfo.h>
+#include <asm/processor.h>
 
 /*
  * Compute the return address and do emulate branch simulation, if required.
@@ -24,15 +27,10 @@ int __compute_return_epc(struct pt_regs *regs)
 	unsigned int *addr, bit, fcr31;
 	long epc;
 	union mips_instruction insn;
-	long rs;
-	long rt;
 
 	epc = regs->cp0_epc;
-	if (epc & 3) {
-		printk("%s: unaligned epc - sending SIGBUS.\n", current->comm);
-		force_sig(SIGBUS, current);
-		return -EFAULT;
-	}
+	if (epc & 3)
+		goto unaligned;
 
 	/*
 	 * Read the instruction
@@ -51,11 +49,10 @@ int __compute_return_epc(struct pt_regs *regs)
 	case spec_op:
 		switch (insn.r_format.func) {
 		case jalr_op:
-			set_gpreg(regs, insn.r_format.rd, epc + 8 );
+			set_gpreg(regs, insn.r_format.rd, epc + 8);
 			/* Fall through */
 		case jr_op:
-			rs = (long) get_gpreg(regs, insn.r_format.rs);
-			regs->cp0_epc = rs;
+			regs->cp0_epc = get_gpreg(regs, insn.r_format.rs);
 			break;
 		}
 		break;
@@ -69,8 +66,7 @@ int __compute_return_epc(struct pt_regs *regs)
 		switch (insn.i_format.rt) {
 	 	case bltz_op:
 		case bltzl_op:
-			rs = (long) get_gpreg(regs, insn.i_format.rs);
-			if (rs < 0)
+			if ((long)get_gpreg(regs, insn.i_format.rs) < 0)
 				epc = epc + 4 + (insn.i_format.simmediate << 2);
 			else
 				epc += 8;
@@ -79,8 +75,7 @@ int __compute_return_epc(struct pt_regs *regs)
 
 		case bgez_op:
 		case bgezl_op:
-			rs = (long) get_gpreg(regs, insn.i_format.rs);
-			if (rs >= 0)
+			if ((long)get_gpreg(regs, insn.i_format.rs) >= 0)
 				epc = epc + 4 + (insn.i_format.simmediate << 2);
 			else
 				epc += 8;
@@ -90,8 +85,7 @@ int __compute_return_epc(struct pt_regs *regs)
 		case bltzal_op:
 		case bltzall_op:
 			set_gpreg(regs, 31, epc + 8);
-			rs = (long) get_gpreg(regs, insn.i_format.rs);
-			if (rs < 0)
+			if ((long)get_gpreg(regs, insn.i_format.rs) < 0)
 				epc = epc + 4 + (insn.i_format.simmediate << 2);
 			else
 				epc += 8;
@@ -101,8 +95,7 @@ int __compute_return_epc(struct pt_regs *regs)
 		case bgezal_op:
 		case bgezall_op:
 			set_gpreg(regs, 31, epc + 8);
-			rs = (long) get_gpreg(regs, insn.i_format.rs);
-			if (rs >= 0)
+			if ((long)get_gpreg(regs, insn.i_format.rs) >= 0)
 				epc = epc + 4 + (insn.i_format.simmediate << 2);
 			else
 				epc += 8;
@@ -115,7 +108,7 @@ int __compute_return_epc(struct pt_regs *regs)
 	 * These are unconditional and in j_format.
 	 */
 	case jal_op:
-		set_gpreg(regs, 31, epc + 8);
+		set_gpreg(regs, 31, regs->cp0_epc + 8);
 	case j_op:
 		epc += 4;
 		epc >>= 28;
@@ -129,9 +122,8 @@ int __compute_return_epc(struct pt_regs *regs)
 	 */
 	case beq_op:
 	case beql_op:
-		rs = (long) get_gpreg(regs, insn.i_format.rs);
-		rt = (long) get_gpreg(regs, insn.i_format.rt);
-		if (rs == rt)
+		if (get_gpreg(regs, insn.i_format.rs) ==
+		    get_gpreg(regs, insn.i_format.rt))
 			epc = epc + 4 + (insn.i_format.simmediate << 2);
 		else
 			epc += 8;
@@ -140,9 +132,8 @@ int __compute_return_epc(struct pt_regs *regs)
 
 	case bne_op:
 	case bnel_op:
-		rs = (long) get_gpreg(regs, insn.i_format.rs);
-		rt = (long) get_gpreg(regs, insn.i_format.rt);
-		if (rs != rt)
+		if (get_gpreg(regs, insn.i_format.rs) !=
+		    get_gpreg(regs, insn.i_format.rt))
 			epc = epc + 4 + (insn.i_format.simmediate << 2);
 		else
 			epc += 8;
@@ -152,8 +143,7 @@ int __compute_return_epc(struct pt_regs *regs)
 	case blez_op: /* not really i_format */
 	case blezl_op:
 		/* rt field assumed to be zero */
-		rs = (long) get_gpreg(regs,insn.i_format.rs);
-		if (rs <= 0)
+		if ((long)get_gpreg(regs, insn.i_format.rs) <= 0)
 			epc = epc + 4 + (insn.i_format.simmediate << 2);
 		else
 			epc += 8;
@@ -163,8 +153,7 @@ int __compute_return_epc(struct pt_regs *regs)
 	case bgtz_op:
 	case bgtzl_op:
 		/* rt field assumed to be zero */
-		rs = (long) get_gpreg(regs, insn.i_format.rs);
-		if (rs > 0)
+		if ((long)get_gpreg(regs, insn.i_format.rs) > 0)
 			epc = epc + 4 + (insn.i_format.simmediate << 2);
 		else
 			epc += 8;
@@ -175,7 +164,10 @@ int __compute_return_epc(struct pt_regs *regs)
 	 * And now the FPA/cp1 branch instructions.
 	 */
 	case cop1_op:
-		asm ("cfc1\t%0,$31":"=r" (fcr31));
+		if (!(mips_cpu.options & MIPS_CPU_FPU))
+			fcr31 = current->thread.fpu.soft.sr;
+		else
+			asm("cfc1\t%0,$31":"=r" (fcr31));
 		bit = (insn.i_format.rt >> 2);
 		bit += (bit != 0);
 		bit += 23;
@@ -202,4 +194,9 @@ int __compute_return_epc(struct pt_regs *regs)
 	}
 
 	return 0;
+
+unaligned:
+	printk("%s: unaligned epc - sending SIGBUS.\n", current->comm);
+	force_sig(SIGBUS, current);
+	return -EFAULT;
 }

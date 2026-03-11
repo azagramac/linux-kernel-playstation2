@@ -25,24 +25,26 @@
  * the kernel and is not a module. Since the functions are used by some Atari
  * drivers, this is the case on the Atari.
  *
+ *
+ * 	1.1	Cesar Barros: SMP locking fixes
+ * 		added changelog
  */
 
-#define NVRAM_VERSION		"1.0"
+#define NVRAM_VERSION		"1.1"
 
 #include <linux/module.h>
 #include <linux/config.h>
+#include <linux/sched.h>
+#include <linux/smp_lock.h>
 
 #define PC		1
 #define ATARI	2
-#define PS2		3
 
 /* select machine configuration */
 #if defined(CONFIG_ATARI)
 #define MACH ATARI
-#elif defined(__i386__) /* and others?? */
+#elif defined(__i386__) || defined(__x86_64__) || defined(__arm__) /* and others?? */
 #define MACH PC
-#elif defined(CONFIG_T10000)
-#define MACH PS2
 #else
 #error Cannot build nvram driver for this machine configuration.
 #endif
@@ -83,22 +85,8 @@
 
 #endif
 
-#if MACH == PS2
-
-#define CHECK_DRIVER_INIT() 1
-
-#define PS2_CKS_RANGE_START	0
-#define PS2_CKS_RANGE_END	4093
-#define PS2_CKS_LOC			4094
-
-#define	mach_check_checksum	ps2_check_checksum
-#define	mach_set_checksum	ps2_set_checksum
-#define	mach_proc_infos		ps2_proc_infos
-
-#endif
-
 /* Note that *all* calls to CMOS_READ and CMOS_WRITE must be done with
- * interrupts disabled. Due to the index-port/data-port design of the RTC, we
+ * rtc_lock held. Due to the index-port/data-port design of the RTC, we
  * don't want two different things trying to get to it at once. (e.g. the
  * periodic 11 min sync from time.c vs. this driver.)
  */
@@ -106,33 +94,27 @@
 #include <linux/types.h>
 #include <linux/errno.h>
 #include <linux/miscdevice.h>
-#include <linux/malloc.h>
+#include <linux/slab.h>
 #include <linux/ioport.h>
 #include <linux/fcntl.h>
 #include <linux/mc146818rtc.h>
 #include <linux/nvram.h>
 #include <linux/init.h>
-#ifdef CONFIG_PROC_FS
 #include <linux/proc_fs.h>
-#endif
+#include <linux/spinlock.h>
 
 #include <asm/io.h>
 #include <asm/uaccess.h>
 #include <asm/system.h>
 
-
-static int nvram_open_cnt = 0;	/* #times opened */
+static int nvram_open_cnt;	/* #times opened */
 static int nvram_open_mode;		/* special open modes */
 #define	NVRAM_WRITE		1		/* opened for writing (exclusive) */
 #define	NVRAM_EXCL		2		/* opened with O_EXCL */
 
-#if MACH != PS2
 #define	RTC_FIRST_BYTE		14	/* RTC register number of first NVRAM byte */
-#define	NVRAM_BYTES			50	/* number of NVRAM bytes */
-#else	/* MACH == PS2 */
-#define	RTC_FIRST_BYTE		0
-#define	NVRAM_BYTES			4096
-#endif	/* MACH == PS2 */
+#define	NVRAM_BYTES			128-RTC_FIRST_BYTE	/* number of NVRAM bytes */
+
 
 static int mach_check_checksum( void );
 static void mach_set_checksum( void );
@@ -141,8 +123,6 @@ static int mach_proc_infos( unsigned char *contents, char *buffer, int *len,
 							off_t *begin, off_t offset, int size );
 #endif
 
-
-#if MACH != PS2
 
 /*
  * These are the internal NVRAM access functions, which do NOT disable
@@ -170,54 +150,6 @@ static __inline__ void nvram_set_checksum_int( void )
 	mach_set_checksum();
 }
 
-#else	/* MACH == PS2 */
-
-/*
- * These are the internal NVRAM access functions, which do NOT disable
- * interrupts and do not check the checksum. Both tasks are left to higher
- * level function, so they need to be done only once per syscall.
- */
-
-static __inline__ unsigned char nvram_read_int( int i )
-{
-	unsigned char save_freq_select;
-	unsigned char result;
-
-	save_freq_select = CMOS_READ(RTC_FREQ_SELECT);
-	CMOS_WRITE(save_freq_select | 0x10, RTC_FREQ_SELECT);
-	CMOS_WRITE(i % 256, 0x50);			/* EXTENDED RAM ADDR-LSB */
-	CMOS_WRITE(i / 256, 0x51);			/* EXTENDED RAM ADDR-MSB */
-	result = CMOS_READ(0x53);			/* EXTENDED RAM DATA PORT */
-	CMOS_WRITE(save_freq_select, RTC_FREQ_SELECT);
-	return(result);
-}
-
-static __inline__ void nvram_write_int( unsigned char c, int i )
-{
-	unsigned char save_freq_select;
-	unsigned char result;
-
-	save_freq_select = CMOS_READ(RTC_FREQ_SELECT);
-	CMOS_WRITE(save_freq_select | 0x10, RTC_FREQ_SELECT);
-	CMOS_WRITE(i % 256, 0x50);			/* EXTENDED RAM ADDR-LSB */
-	CMOS_WRITE(i / 256, 0x51);			/* EXTENDED RAM ADDR-MSB */
-	CMOS_WRITE(c, 0x53);				/* EXTENDED RAM DATA PORT */
-	CMOS_WRITE(save_freq_select, RTC_FREQ_SELECT);
-}
-
-static __inline__ int nvram_check_checksum_int( void )
-{
-	return( mach_check_checksum() );
-}
-
-static __inline__ void nvram_set_checksum_int( void )
-{
-	mach_set_checksum();
-}
-
-#endif	/* MACH == PS2 */
-
-
 #if MACH == ATARI
 
 /*
@@ -236,21 +168,20 @@ unsigned char nvram_read_byte( int i )
 	unsigned long flags;
 	unsigned char c;
 
-	save_flags(flags);
-	cli();
+	spin_lock_irqsave (&rtc_lock, flags);
 	c = nvram_read_int( i );
-	restore_flags(flags);
+	spin_unlock_irqrestore (&rtc_lock, flags);
 	return( c );
 }
 
+/* This races nicely with trying to read with checksum checking (nvram_read) */
 void nvram_write_byte( unsigned char c, int i )
 {
 	unsigned long flags;
 
-	save_flags(flags);
-	cli();
+	spin_lock_irqsave (&rtc_lock, flags);
 	nvram_write_int( c, i );
-	restore_flags(flags);
+	spin_unlock_irqrestore (&rtc_lock, flags);
 }
 
 int nvram_check_checksum( void )
@@ -258,10 +189,9 @@ int nvram_check_checksum( void )
 	unsigned long flags;
 	int rv;
 
-	save_flags(flags);
-	cli();
+	spin_lock_irqsave (&rtc_lock, flags);
 	rv = nvram_check_checksum_int();
-	restore_flags(flags);
+	spin_unlock_irqrestore (&rtc_lock, flags);
 	return( rv );
 }
 
@@ -269,10 +199,9 @@ void nvram_set_checksum( void )
 {
 	unsigned long flags;
 
-	save_flags(flags);
-	cli();
+	spin_lock_irqsave (&rtc_lock, flags);
 	nvram_set_checksum_int();
-	restore_flags(flags);
+	spin_unlock_irqrestore (&rtc_lock, flags);
 }
 
 #endif /* MACH == ATARI */
@@ -301,63 +230,67 @@ static long long nvram_llseek(struct file *file,loff_t offset, int origin )
 static ssize_t nvram_read(struct file * file,
 	char * buf, size_t count, loff_t *ppos )
 {
-	unsigned long flags;
+	char contents [NVRAM_BYTES];
 	unsigned i = *ppos;
-	char *tmp = buf;
-	
-	if (i != *ppos)
-		return -EINVAL;
+	char *tmp;
 
-	save_flags(flags);
-	cli();
+	spin_lock_irq (&rtc_lock);
 	
-	if (!nvram_check_checksum_int()) {
-		restore_flags(flags);
-		return( -EIO );
-	}
+	if (!nvram_check_checksum_int())
+		goto checksum_err;
 
-	for( ; count-- > 0 && i < NVRAM_BYTES; ++i, ++tmp )
-		put_user( nvram_read_int(i), tmp );
+	for (tmp = contents; count-- > 0 && i < NVRAM_BYTES; ++i, ++tmp)
+		*tmp = nvram_read_int(i);
+
+	spin_unlock_irq (&rtc_lock);
+
+	if (copy_to_user (buf, contents, tmp - contents))
+		return -EFAULT;
+
 	*ppos = i;
 
-	restore_flags(flags);
-	return( tmp - buf );
+	return (tmp - contents);
+
+checksum_err:
+	spin_unlock_irq (&rtc_lock);
+	return -EIO;
 }
 
 static ssize_t nvram_write(struct file * file,
 		const char * buf, size_t count, loff_t *ppos )
 {
-	unsigned long flags;
+	char contents [NVRAM_BYTES];
 	unsigned i = *ppos;
-	const char *tmp = buf;
-	char c;
-	
-	if (i != *ppos)
-		return -EINVAL;
+	char * tmp;
 
-	save_flags(flags);
-	cli();
-	
-	if (!nvram_check_checksum_int()) {
-		restore_flags(flags);
-		return( -EIO );
-	}
+	if (copy_from_user (contents, buf, (NVRAM_BYTES - i) < count ?
+						(NVRAM_BYTES - i) : count))
+		return -EFAULT;
 
-	for( ; count-- > 0 && i < NVRAM_BYTES; ++i, ++tmp ) {
-		get_user( c, tmp );
-		nvram_write_int( c, i );
-	}
+	spin_lock_irq (&rtc_lock);
+
+	if (!nvram_check_checksum_int())
+		goto checksum_err;
+
+	for (tmp = contents; count-- > 0 && i < NVRAM_BYTES; ++i, ++tmp)
+		nvram_write_int (*tmp, i);
+
 	nvram_set_checksum_int();
+
+	spin_unlock_irq (&rtc_lock);
+
 	*ppos = i;
 
-	restore_flags(flags);
-	return( tmp - buf );
+	return (tmp - contents);
+
+checksum_err:
+	spin_unlock_irq (&rtc_lock);
+	return -EIO;
 }
 
 static int nvram_ioctl( struct inode *inode, struct file *file,
 						unsigned int cmd, unsigned long arg )
 {
-	unsigned long flags;
 	int i;
 	
 	switch( cmd ) {
@@ -366,14 +299,13 @@ static int nvram_ioctl( struct inode *inode, struct file *file,
 		if (!capable(CAP_SYS_ADMIN))
 			return( -EACCES );
 
-		save_flags(flags);
-		cli();
+		spin_lock_irq (&rtc_lock);
 
 		for( i = 0; i < NVRAM_BYTES; ++i )
 			nvram_write_int( 0, i );
 		nvram_set_checksum_int();
 		
-		restore_flags(flags);
+		spin_unlock_irq (&rtc_lock);
 		return( 0 );
 	  
 	  case NVRAM_SETCKS:		/* just set checksum, contents unchanged
@@ -382,10 +314,9 @@ static int nvram_ioctl( struct inode *inode, struct file *file,
 		if (!capable(CAP_SYS_ADMIN))
 			return( -EACCES );
 
-		save_flags(flags);
-		cli();
+		spin_lock_irq (&rtc_lock);
 		nvram_set_checksum_int();
-		restore_flags(flags);
+		spin_unlock_irq (&rtc_lock);
 		return( 0 );
 
 	  default:
@@ -405,40 +336,39 @@ static int nvram_open( struct inode *inode, struct file *file )
 	if (file->f_mode & 2)
 		nvram_open_mode |= NVRAM_WRITE;
 	nvram_open_cnt++;
-	MOD_INC_USE_COUNT;
 	return( 0 );
 }
 
 static int nvram_release( struct inode *inode, struct file *file )
 {
+	lock_kernel();
 	nvram_open_cnt--;
 	if (file->f_flags & O_EXCL)
 		nvram_open_mode &= ~NVRAM_EXCL;
 	if (file->f_mode & 2)
 		nvram_open_mode &= ~NVRAM_WRITE;
+	unlock_kernel();
 
-	MOD_DEC_USE_COUNT;
 	return( 0 );
 }
 
 
-#ifdef CONFIG_PROC_FS
-
-struct proc_dir_entry *proc_nvram;
+#ifndef CONFIG_PROC_FS
+static int nvram_read_proc( char *buffer, char **start, off_t offset,
+			    int size, int *eof, void *data) { return 0; }
+#else
 
 static int nvram_read_proc( char *buffer, char **start, off_t offset,
 							int size, int *eof, void *data )
 {
-	unsigned long flags;
 	unsigned char contents[NVRAM_BYTES];
     int i, len = 0;
     off_t begin = 0;
-	
-	save_flags(flags);
-	cli();
+
+	spin_lock_irq (&rtc_lock);
 	for( i = 0; i < NVRAM_BYTES; ++i )
 		contents[i] = nvram_read_int( i );
-	restore_flags(flags);
+	spin_unlock_irq (&rtc_lock);
 	
 	*eof = mach_proc_infos( contents, buffer, &len, &begin, offset, size );
 
@@ -446,6 +376,7 @@ static int nvram_read_proc( char *buffer, char **start, off_t offset,
 		return( 0 );
     *start = buffer + (offset - begin);
     return( size < begin + len - offset ? size : begin + len - offset );
+	
 }
 
 /* This macro frees the machine specific function from bounds checking and
@@ -461,19 +392,16 @@ static int nvram_read_proc( char *buffer, char **start, off_t offset,
 		}												\
 	} while(0)
 
-#endif
+#endif /* CONFIG_PROC_FS */
 
 static struct file_operations nvram_fops = {
-	nvram_llseek,
-	nvram_read,
-	nvram_write,
-	NULL,			/* No readdir */
-	NULL,			/* No poll */
-	nvram_ioctl,
-	NULL,			/* No mmap */
-	nvram_open,
-	NULL,			/* flush */
-	nvram_release
+	owner:		THIS_MODULE,
+	llseek:		nvram_llseek,
+	read:		nvram_read,
+	write:		nvram_write,
+	ioctl:		nvram_ioctl,
+	open:		nvram_open,
+	release:	nvram_release,
 };
 
 static struct miscdevice nvram_dev = {
@@ -483,37 +411,41 @@ static struct miscdevice nvram_dev = {
 };
 
 
-__initfunc(int nvram_init(void))
+static int __init nvram_init(void)
 {
+	int ret;
+
 	/* First test whether the driver should init at all */
 	if (!CHECK_DRIVER_INIT())
 	    return( -ENXIO );
 
-	printk(KERN_INFO "Non-volatile memory driver v%s\n", NVRAM_VERSION );
-	misc_register( &nvram_dev );
-#ifdef CONFIG_PROC_FS
-	if ((proc_nvram = create_proc_entry( "nvram", 0, 0 )))
-		proc_nvram->read_proc = nvram_read_proc;
-#endif
-	
-	return( 0 );
+	ret = misc_register( &nvram_dev );
+	if (ret) {
+		printk(KERN_ERR "nvram: can't misc_register on minor=%d\n", NVRAM_MINOR);
+		goto out;
+	}
+	if (!create_proc_read_entry("driver/nvram",0,0,nvram_read_proc,NULL)) {
+		printk(KERN_ERR "nvram: can't create /proc/driver/nvram\n");
+		ret = -ENOMEM;
+		goto outmisc;
+	}
+	ret = 0;
+	printk(KERN_INFO "Non-volatile memory driver v" NVRAM_VERSION "\n");
+out:
+	return( ret );
+outmisc:
+	misc_deregister( &nvram_dev );
+	goto out;
 }
 
-#ifdef MODULE
-int init_module (void)
+static void __exit nvram_cleanup_module (void)
 {
-	return( nvram_init() );
-}
-
-void cleanup_module (void)
-{
-#ifdef CONFIG_PROC_FS
-	if (proc_nvram)
-		remove_proc_entry( "nvram", 0 );
-#endif
+	remove_proc_entry( "driver/nvram", 0 );
 	misc_deregister( &nvram_dev );
 }
-#endif
+
+module_init(nvram_init);
+module_exit(nvram_cleanup_module);
 
 
 /*
@@ -549,7 +481,8 @@ static void pc_set_checksum( void )
 #ifdef CONFIG_PROC_FS
 
 static char *floppy_types[] = {
-	"none", "5.25'' 360k", "5.25'' 1.2M", "3.5'' 720k", "3.5'' 1.44M"
+	"none", "5.25'' 360k", "5.25'' 1.2M", "3.5'' 720k", "3.5'' 1.44M",
+	"3.5'' 2.88M", "3.5'' 2.88M"
 };
 
 static char *gfx_types[] = {
@@ -562,15 +495,13 @@ static char *gfx_types[] = {
 static int pc_proc_infos( unsigned char *nvram, char *buffer, int *len,
 						  off_t *begin, off_t offset, int size )
 {
-	unsigned long flags;
 	int checksum;
 	int type;
 
-	save_flags(flags);
-	cli();
+	spin_lock_irq (&rtc_lock);
 	checksum = nvram_check_checksum_int();
-	restore_flags(flags);
-	
+	spin_unlock_irq (&rtc_lock);
+
 	PRINT_PROC( "Checksum status: %svalid\n", checksum ? "" : "not " );
 
 	PRINT_PROC( "# floppies     : %d\n",
@@ -591,14 +522,14 @@ static int pc_proc_infos( unsigned char *nvram, char *buffer, int *len,
 	PRINT_PROC( "HD 0 type      : " );
 	type = nvram[4] >> 4;
 	if (type)
-		PRINT_PROC( " %02x\n", type == 0x0f ? nvram[11] : type );
+		PRINT_PROC( "%02x\n", type == 0x0f ? nvram[11] : type );
 	else
 		PRINT_PROC( "none\n" );
 
 	PRINT_PROC( "HD 1 type      : " );
 	type = nvram[4] & 0x0f;
 	if (type)
-		PRINT_PROC( " %02x\n", type == 0x0f ? nvram[12] : type );
+		PRINT_PROC( "%02x\n", type == 0x0f ? nvram[12] : type );
 	else
 		PRINT_PROC( "none\n" );
 
@@ -764,80 +695,9 @@ static int atari_proc_infos( unsigned char *nvram, char *buffer, int *len,
 
 #endif /* MACH == ATARI */
 
-#if MACH == PS2
+MODULE_LICENSE("GPL");
 
-static int ps2_check_checksum( void )
-{
-	int i;
-	unsigned short sum = 0;
-	
-	for( i = PS2_CKS_RANGE_START; i <= PS2_CKS_RANGE_END; ++i )
-		sum += nvram_read_int( i );
-	return( (sum & 0xffff) ==
-			((nvram_read_int(PS2_CKS_LOC) << 8) |
-			 nvram_read_int(PS2_CKS_LOC+1)) );
-}
-
-static void ps2_set_checksum( void )
-{
-	int i;
-	unsigned short sum = 0;
-	
-	for( i = PS2_CKS_RANGE_START; i <= PS2_CKS_RANGE_END; ++i )
-		sum += nvram_read_int( i );
-	nvram_write_int( sum >> 8, PS2_CKS_LOC );
-	nvram_write_int( sum & 0xff, PS2_CKS_LOC+1 );
-}
-
-#ifdef CONFIG_PROC_FS
-
-static int ps2_proc_infos( unsigned char *nvram, char *buffer, int *len,
-						  off_t *begin, off_t offset, int size )
-{
-	unsigned long flags;
-	int checksum;
-	int i;
-
-	save_flags(flags);
-	cli();
-	checksum = nvram_check_checksum_int();
-	restore_flags(flags);
-	
-	PRINT_PROC( "Checksum status: %svalid\n", checksum ? "" : "not " );
-
-#if 0
-	PRINT_PROC( "NVRAM contents:\n" );
-	for (i = 0; i < NVRAM_BYTES; i++) {
-		if ((i % 16) == 0)
-			PRINT_PROC("%04X: ", i);
-		PRINT_PROC("%02X ", nvram[i]);
-		if ((i % 16) == 15)
-			PRINT_PROC("\n");
-	}
-	PRINT_PROC("\n");
-#else
-	if (checksum) {
-		PRINT_PROC( "NVRAM contents:\n" );
-		i = 0;
-		while (nvram[i] != '\0') {
-			do {
-				if (i >= PS2_CKS_LOC)
-					break;
-				PRINT_PROC("%c", nvram[i++]);
-			} while (nvram[i] != '\0');
-			PRINT_PROC("\n");
-			i++;
-			if (i >= PS2_CKS_LOC)
-				break;
-		}
-	}
-#endif	
-
-	return( 1 );
-}
-#endif
-
-#endif /* MACH == PS2 */
+EXPORT_NO_SYMBOLS;
 
 /*
  * Local variables:
@@ -845,3 +705,4 @@ static int ps2_proc_infos( unsigned char *nvram, char *buffer, int *len,
  *  tab-width: 4
  * End:
  */
+

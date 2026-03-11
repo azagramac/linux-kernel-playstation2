@@ -82,6 +82,11 @@ struct ps2_plist_spr {
     struct ps2_packet_spr *packet;
 };
 
+struct ps2_pchain {
+    void *ptr;
+    int tte;
+};
+
 struct ps2_pstop {
     void *ptr;
     int qct;
@@ -166,6 +171,11 @@ struct ps2_sprinfo {
     unsigned long size;
 };
 
+struct ps2_sgssreg_vb {
+    int num;
+    struct ps2_gssreg *gssreg;
+};
+
 /* ioctl function number defines */
 
 #define PS2IOC_MAGIC		0xee
@@ -215,6 +225,7 @@ struct ps2_sprinfo {
 #define PS2IOC_GPMODE		_IOR(PS2IOC_MAGIC, 50, struct ps2_pmode)
 #define PS2IOC_DPMS		_IO(PS2IOC_MAGIC, 51)
 #define PS2IOC_LOADIMAGEA	_IOW(PS2IOC_MAGIC, 52, struct ps2_image)
+#define PS2IOC_SGSSREG_VB	_IOW(PS2IOC_MAGIC, 53, struct ps2_sgssreg_vb)
 
 /* ps2vpu0, ps2vpu1 */
 #define PS2IOC_VPUINFO		_IOR(PS2IOC_MAGIC, 64, struct ps2_vpuinfo)
@@ -233,5 +244,11 @@ struct ps2_sprinfo {
 
 /* ps2spr */
 #define PS2IOC_SPRINFO		_IOR(PS2IOC_MAGIC, 96, struct ps2_sprinfo)
+
+/* ps2mem */
+#define PS2IOC_PHYSADDR		_IO(PS2IOC_MAGIC, 128)
+
+/* ps2gs, ps2vpu0, ps2vpu1 */
+#define PS2IOC_SENDC		_IOW(PS2IOC_MAGIC, 129, struct ps2_pchain)
 
 #endif /* __PS2_DEV_H */

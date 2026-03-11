@@ -95,26 +95,16 @@ struct ip_mc_list
 	struct ip_mc_list	*next;
 	struct timer_list	timer;
 	int			users;
+	atomic_t		refcnt;
+	spinlock_t		lock;
 	char			tm_running;
 	char			reporter;
 	char			unsolicit_count;
 	char			loaded;
 };
 
-extern __inline__ int ip_check_mc(struct device *dev, u32 mc_addr)
-{
-	struct in_device *in_dev = dev->ip_ptr;
-	struct ip_mc_list *im;
-
-	if (in_dev) {
-		for (im=in_dev->mc_list; im; im=im->next)
-			if (im->multiaddr == mc_addr)
-				return 1;
-	}
-	return 0;
-}
-
-extern int igmp_rcv(struct sk_buff *, unsigned short);
+extern int ip_check_mc(struct in_device *dev, u32 mc_addr);
+extern int igmp_rcv(struct sk_buff *);
 extern int ip_mc_join_group(struct sock *sk, struct ip_mreqn *imr);
 extern int ip_mc_leave_group(struct sock *sk, struct ip_mreqn *imr);
 extern void ip_mc_drop_socket(struct sock *sk);

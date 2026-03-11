@@ -14,7 +14,7 @@
 #include <linux/string.h>
 #include <linux/mm.h>
 #include <linux/tty.h>
-#include <linux/malloc.h>
+#include <linux/slab.h>
 #include <linux/vmalloc.h>
 #include <linux/delay.h>
 #include <linux/interrupt.h>
@@ -30,9 +30,6 @@
 #include <video/fbcon-cfb16.h>
 #include <video/fbcon-cfb24.h>
 #include <video/fbcon-cfb32.h>
-
-
-#define arraysize(x)	(sizeof(x)/sizeof(*(x)))
 
 
     /*
@@ -78,10 +75,8 @@ static int vfb_enable = 0;	/* disabled by default */
      *  Interface used by the world
      */
 
-void vfb_setup(char *options, int *ints);
+int vfb_setup(char*);
 
-static int vfb_open(struct fb_info *info, int user);
-static int vfb_release(struct fb_info *info, int user);
 static int vfb_get_fix(struct fb_fix_screeninfo *fix, int con,
 		       struct fb_info *info);
 static int vfb_get_var(struct fb_var_screeninfo *var, int con,
@@ -94,15 +89,13 @@ static int vfb_get_cmap(struct fb_cmap *cmap, int kspc, int con,
 			struct fb_info *info);
 static int vfb_set_cmap(struct fb_cmap *cmap, int kspc, int con,
 			struct fb_info *info);
-static int vfb_ioctl(struct inode *inode, struct file *file, u_int cmd,
-		     u_long arg, int con, struct fb_info *info);
 
 
     /*
      *  Interface to the low level console driver
      */
 
-void vfb_init(void);
+int vfb_init(void);
 static int vfbcon_switch(int con, struct fb_info *info);
 static int vfbcon_updatevar(int con, struct fb_info *info);
 static void vfbcon_blank(int blank, struct fb_info *info);
@@ -124,31 +117,14 @@ static void do_install_cmap(int con, struct fb_info *info);
 
 
 static struct fb_ops vfb_ops = {
-    vfb_open, vfb_release, vfb_get_fix, vfb_get_var, vfb_set_var, vfb_get_cmap,
-    vfb_set_cmap, vfb_pan_display, vfb_ioctl
+	owner:		THIS_MODULE,
+	fb_get_fix:	vfb_get_fix,
+	fb_get_var:	vfb_get_var,
+	fb_set_var:	vfb_set_var,
+	fb_get_cmap:	vfb_get_cmap,
+	fb_set_cmap:	vfb_set_cmap,
+	fb_pan_display:	vfb_pan_display,
 };
-
-
-    /*
-     *  Open/Release the frame buffer device
-     */
-
-static int vfb_open(struct fb_info *info, int user)
-{
-    /*                                                                     
-     *  Nothing, only a usage count for the moment                          
-     */                                                                    
-
-    MOD_INC_USE_COUNT;
-    return(0);                              
-}
-        
-static int vfb_release(struct fb_info *info, int user)
-{
-    MOD_DEC_USE_COUNT;
-    return(0);                                                    
-}
-
 
     /*
      *  Get the Fixed Part of the Display
@@ -395,18 +371,7 @@ static int vfb_set_cmap(struct fb_cmap *cmap, int kspc, int con,
 }
 
 
-    /*
-     *  Virtual Frame Buffer Specific ioctls
-     */
-
-static int vfb_ioctl(struct inode *inode, struct file *file, u_int cmd,
-		     u_long arg, int con, struct fb_info *info)
-{
-    return -EINVAL;
-}
-
-
-__initfunc(void vfb_setup(char *options, int *ints))
+int __init vfb_setup(char *options)
 {
     char *this_opt;
 
@@ -415,13 +380,13 @@ __initfunc(void vfb_setup(char *options, int *ints))
     vfb_enable = 1;
 
     if (!options || !*options)
-	return;
+	return 0;
 
-    for (this_opt = strtok(options, ","); this_opt;
-	 this_opt = strtok(NULL, ",")) {
+    while ((this_opt = strsep(&options, ",")) != NULL) {
 	if (!strncmp(this_opt, "font:", 5))
 	    strcpy(fb_info.fontname, this_opt+5);
     }
+    return 0;
 }
 
 
@@ -429,13 +394,13 @@ __initfunc(void vfb_setup(char *options, int *ints))
      *  Initialisation
      */
 
-__initfunc(void vfb_init(void))
+int __init vfb_init(void)
 {
     if (!vfb_enable)
-	return;
+	return -ENXIO;
 
     if (!(videomemory = (u_long)vmalloc(videomemorysize)))
-	return;
+	return -ENOMEM;
 
     strcpy(fb_info.modename, vfb_name);
     fb_info.changevar = NULL;
@@ -451,11 +416,12 @@ __initfunc(void vfb_init(void))
 
     if (register_framebuffer(&fb_info) < 0) {
 	vfree((void *)videomemory);
-	return;
+	return -EINVAL;
     }
 
-    printk("fb%d: Virtual frame buffer device, using %ldK of video memory\n",
+    printk(KERN_INFO "fb%d: Virtual frame buffer device, using %ldK of video memory\n",
 	   GET_FB_IDX(fb_info.node), videomemorysize>>10);
+    return 0;
 }
 
 
@@ -494,7 +460,7 @@ static u_long get_line_length(int xres_virtual, int bpp)
 {
     u_long length;
     
-    length = (xres_virtual+bpp-1)/bpp;
+    length = xres_virtual*bpp;
     length = (length+31)&-32;
     length >>= 3;
     return(length);
@@ -505,7 +471,7 @@ static void vfb_encode_fix(struct fb_fix_screeninfo *fix,
 {
     memset(fix, 0, sizeof(struct fb_fix_screeninfo));
     strcpy(fix->id, vfb_name);
-    fix->smem_start = (char *)videomemory;
+    fix->smem_start = videomemory;
     fix->smem_len = videomemorysize;
     fix->type = FB_TYPE_PACKED_PIXELS;
     fix->type_aux = 0;
@@ -634,10 +600,11 @@ static void do_install_cmap(int con, struct fb_info *info)
 
 
 #ifdef MODULE
+MODULE_LICENSE("GPL");
+
 int init_module(void)
 {
-    vfb_init();
-    return 0;
+    return vfb_init();
 }
 
 void cleanup_module(void)

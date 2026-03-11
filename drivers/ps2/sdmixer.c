@@ -1,29 +1,27 @@
 /*
  *  PlayStation 2 Mixer driver
  *
- *        Copyright (C) 2000, 2001  Sony Computer Entertainment Inc.
+ *        Copyright (C) 2000-2002  Sony Computer Entertainment Inc.
  *
  * This file is subject to the terms and conditions of the GNU General
  * Public License Version 2. See the file "COPYING" in the main
  * directory of this archive for more details.
  *
- * $Id: sdmixer.c,v 1.8.6.3 2001/09/19 10:08:23 takemura Exp $
+ * $Id: sdmixer.c,v 1.1.2.3 2002/04/18 05:47:22 takemura Exp $
  */
 
 #define __NO_VERSION__
 #include <linux/module.h>
 #include <linux/kernel.h>
 #include <linux/init.h>
-#include <linux/malloc.h>
+#include <linux/slab.h>
 #include <linux/interrupt.h>
 #include <linux/soundcard.h>
 #include <asm/io.h>
 #include <asm/addrspace.h>
 #include <asm/uaccess.h>
-#include <asm/spinlock.h>
 #include <asm/ps2/sifdefs.h>
 #include <asm/ps2/siflock.h>
-#include "../sound/soundmodule.h"
 #include "../sound/sound_config.h"
 #include "sd.h"
 #include "sdmacro.h"
@@ -49,21 +47,11 @@ static int ps2sdmixer_ioctl(struct inode *, struct file *, unsigned int, unsigne
  * variables and data
  */
 struct file_operations ps2sd_mixer_fops = {
-	ps2sdmixer_llseek,
-	NULL,			/* read */
-	NULL,			/* write */
-	NULL,			/* readdir */
-	NULL,			/* poll */
-	ps2sdmixer_ioctl,
-	NULL,			/* mmap */
-	&ps2sdmixer_open,
-	NULL,			/* flush */
-	ps2sdmixer_release,
-	NULL,			/* fsync */
-	NULL,			/* fasync */
-	NULL,			/* check_media_change */
-	NULL,			/* revalidate */
-	NULL,			/* lock */
+	owner:		THIS_MODULE,
+	llseek:		ps2sdmixer_llseek,
+	ioctl:		ps2sdmixer_ioctl,
+	open:		ps2sdmixer_open,
+	release:	ps2sdmixer_release,
 };
 
 /*
@@ -159,7 +147,8 @@ ps2sdmixer_do_ioctl(struct ps2sd_mixer_context *mixer,
 		if (SOUND_MIXER_NRDEVICES <= i || 
 		    mixer->channels[i] == NULL)
 			return -EINVAL;
-		get_user_ret(val, (int *)arg, -EFAULT);
+		if (get_user(val, (int *)arg))
+			return (-EFAULT);
 
 		res = ps2sdmixer_setvol(mixer->channels[i],
 					(val >> 8) & 0xff, val & 0xff);
@@ -181,7 +170,6 @@ ps2sdmixer_open(struct inode *inode, struct file *filp)
 
 	filp->private_data = mixer;
 
-	MOD_INC_USE_COUNT;
 	return 0;
 }
 
@@ -189,7 +177,6 @@ static int
 ps2sdmixer_release(struct inode *inode, struct file *filp)
 {
 
-	MOD_DEC_USE_COUNT;
 	return 0;
 }
 
@@ -223,9 +210,9 @@ ps2sdmixer_setvol(struct ps2sd_mixer_channel *ch, int volr, int voll)
 
 	DPRINT(DBG_MIXER, "%14s R=%04x/L=%04x\n", ch->name, volr, voll);
 
-	if ((res = ps2sif_lock(ps2sd_mc.lock, "mixer volume")) < 0) {
+	res = ps2sif_lock_interruptible(ps2sd_mc.lock, "mixer volume");
+	if (res < 0)
 		return res;
-	}
 
 	if (ch->regr != -1) {
 	  res = ps2sdcall_set_reg(ch->regr, volr);

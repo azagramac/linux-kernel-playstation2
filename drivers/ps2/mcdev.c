@@ -1,18 +1,18 @@
 /*
  *  PlayStation 2 Memory Card driver
  *
- *        Copyright (C) 2000, 2001  Sony Computer Entertainment Inc.
+ *        Copyright (C) 2000-2002  Sony Computer Entertainment Inc.
  *
  *  This file is subject to the terms and conditions of the GNU General
  *  Public License Version 2. See the file "COPYING" in the main
  *  directory of this archive for more details.
  *
- * $Id: mcdev.c,v 1.10.6.1 2001/09/19 10:08:22 takemura Exp $
+ * $Id: mcdev.c,v 1.1.2.5 2002/11/20 10:48:14 takemura Exp $
  */
 
-#include <linux/kernel.h>
+#include <linux/module.h>
 #include <linux/poll.h>
-#include <linux/malloc.h>
+#include <linux/slab.h>
 #include <linux/ps2/mcio.h>
 #include <linux/major.h>
 #include <asm/ps2/sifdefs.h>
@@ -20,7 +20,7 @@
 #include "mc.h"
 #include "mccall.h"
 
-#define PS2MC_DEBUG
+//#define PS2MC_DEBUG
 #include "mcpriv.h"
 #include "mc_debug.h"
 
@@ -51,32 +51,21 @@
 static int ps2mc_devioctl(struct inode *, struct file *, u_int, u_long);
 static int ps2mc_devopen(struct inode *, struct file *);
 static int ps2mc_devrelease(struct inode *, struct file *);
-static ssize_t ps2mc_devread(struct file *, char *, size_t, loff_t *);
 static int ps2mc_devcheck(kdev_t);
-static void do_ps2mc_request(void);
+static void do_ps2mc_request(request_queue_t *);
 
 /*
  * variables
  */
-struct file_operations ps2mc_fops = {
-	NULL,			/* lseek	*/
-	ps2mc_devread,		/* read		*/
-	NULL,			/* write	*/
-	NULL,			/* readdir	*/
-	NULL,			/* poll		*/
-	ps2mc_devioctl,		/* ioctl	*/
-	NULL,			/* mmap		*/
-	ps2mc_devopen,		/* open		*/
-	NULL,			/* flush	*/
-	ps2mc_devrelease,	/* release	*/
-	NULL,			/* fsync	*/
-	NULL,			/* fasync	*/
-	ps2mc_devcheck,		/* check_media_change	*/
-	NULL,			/* revalidate	*/
-	NULL,			/* lock		*/
+struct block_device_operations ps2mc_bdops = {
+	owner:			THIS_MODULE,
+	ioctl:			ps2mc_devioctl,
+	open:			ps2mc_devopen,
+	release:		ps2mc_devrelease,
+	check_media_change:	ps2mc_devcheck,
 };
 
-int ps2mc_opened[PS2MC_NPORTS][PS2MC_NSLOTS];
+atomic_t ps2mc_opened[PS2MC_NPORTS][PS2MC_NSLOTS];
 int (*ps2mc_blkrw_hook)(int, int, void*, int);
 
 /*
@@ -90,12 +79,13 @@ ps2mc_devinit(void)
 	/*
 	 * register block device entry
 	 */
-	if ((res = register_blkdev(PS2MC_MAJOR, "ps2mc", &ps2mc_fops)) < 0) {
+	if ((res = register_blkdev(PS2MC_MAJOR, "ps2mc", &ps2mc_bdops)) < 0) {
 		printk(KERN_ERR "Unable to get major %d for PS2 Memory Card\n",
 		       PS2MC_MAJOR);
                 return -1;
 	}
-	blk_dev[MAJOR_NR].request_fn = DEVICE_REQUEST;
+	blk_init_queue(BLK_DEFAULT_QUEUE(MAJOR_NR), DEVICE_REQUEST);
+	blk_queue_headactive(BLK_DEFAULT_QUEUE(MAJOR_NR), 0);
 	blk_size[MAJOR_NR] = NULL;
 	blksize_size[MAJOR_NR] = NULL;
 
@@ -119,12 +109,13 @@ ps2mc_devioctl(struct inode *inode, struct file *filp, u_int cmd, u_long arg)
 	kdev_t devno = inode->i_rdev;
 	int portslot = MINOR(devno);
 	int n, res, fd;
-	int port = PS2MC_PORT(portslot);
-	int slot = PS2MC_SLOT(portslot);
+	int port, slot;
 	struct ps2mc_cardinfo info;
 	struct ps2mc_arg cmdarg;
 	char path[PS2MC_NAME_MAX+1];
 
+	port = PS2MC_PORT(portslot);
+	slot = PS2MC_SLOT(portslot);
 	switch (cmd) {
 	case PS2MC_IOCGETINFO:
 		DPRINT(DBG_DEV, "device ioctl: card%x%x cmd=GETINFO\n",
@@ -136,7 +127,6 @@ ps2mc_devioctl(struct inode *inode, struct file *filp, u_int cmd, u_long arg)
 	case PS2MC_IOCFORMAT:
 		DPRINT(DBG_DEV, "device ioctl: card%x%x cmd=FORMAT\n",
 		       port, slot);
-		ps2mc_dircache_invalidate(portslot);
 		return ps2mc_format(portslot);
 
 	case PS2MC_IOCSOFTFORMAT:
@@ -157,13 +147,10 @@ ps2mc_devioctl(struct inode *inode, struct file *filp, u_int cmd, u_long arg)
 	case PS2MC_IOCUNFORMAT:
 		DPRINT(DBG_DEV, "device ioctl: card%x%x cmd=UNFORMAT\n",
 		       port, slot);
-		ps2mc_dircache_invalidate(portslot);
 		return ps2mc_unformat(portslot);
 
 	case PS2MC_IOCWRITE:
 	case PS2MC_IOCREAD:
-		ps2mc_dircache_invalidate(portslot);
-
 		/* get arguments */
 		if (copy_from_user(&cmdarg, (void *)arg, sizeof(cmdarg)))
 			return -EFAULT;
@@ -181,7 +168,18 @@ ps2mc_devioctl(struct inode *inode, struct file *filp, u_int cmd, u_long arg)
 		       port, slot, cmd == PS2MC_IOCWRITE ? "WRITE" : "READ",
 		       path, cmdarg.pos);
 
-		if ((fd = ps2mc_open(portslot, path, cmdarg.mode)) < 0)
+		res = ps2sif_lock_interruptible(ps2mc_lock, "mc call");
+		if (res < 0)
+			return (res);
+		fd = ps2mc_open(portslot, path, cmdarg.mode);
+		/*
+		 * Invalidate directory cache because 
+		 * the file might be created.
+		 */
+		ps2mc_dircache_invalidate(portslot);
+		ps2sif_unlock(ps2mc_lock);
+
+		if (fd < 0)
 			return (fd);
 
 		if ((res = ps2mc_lseek(fd, cmdarg.pos, 0 /* SEEK_SET */)) < 0)
@@ -221,6 +219,15 @@ ps2mc_devioctl(struct inode *inode, struct file *filp, u_int cmd, u_long arg)
 		ps2mc_set_state(portslot, PS2MC_TYPE_EMPTY);
 		return (0);
 
+	case PS2MC_CALL:
+		res = ps2sif_lock_interruptible(ps2mc_lock, "mc call");
+		if (res < 0)
+			return (res);
+		res = sbios_rpc(SBR_MC_CALL, (void*)arg, &n);
+		ps2sif_unlock(ps2mc_lock);
+
+		return ((res < 0) ? -EBUSY : 0);
+
 	}
 
 	return -EINVAL;
@@ -240,7 +247,7 @@ ps2mc_devopen(struct inode *inode, struct file *filp)
 	    slot < 0 || PS2MC_NSLOTS <= slot)
 		return (-ENODEV);
 
-	ps2mc_opened[port][slot]++;
+	atomic_inc(&ps2mc_opened[port][slot]);
 	filp->private_data = (void*)portslot;
 
 	return (0);
@@ -260,88 +267,61 @@ ps2mc_devrelease(struct inode *inode, struct file *filp)
 	    slot < 0 || PS2MC_NSLOTS <= slot)
 		return (-ENODEV);
 
-	ps2mc_opened[port][slot]--;
+	atomic_dec(&ps2mc_opened[port][slot]);
 
 	return (0);
 }
 
 static void
-do_ps2mc_request(void)
+do_ps2mc_request(request_queue_t *req)
 {
-	struct request *current_request;
+	up(&ps2mc_waitsem);
+}
+
+void
+ps2mc_process_request(void)
+{
 	char *cmd;
 	int res;
 	kdev_t dev;
+	unsigned long flags;
 
 repeat:
 	INIT_REQUEST;
-	current_request=CURRENT;
-	CURRENT=current_request->next;
-	spin_unlock_irq(&io_request_lock);
-
-	if (current_request->cmd == WRITE) {
+	if (CURRENT->cmd == WRITE) {
 		cmd = "write";
 	} else
-	if (current_request->cmd == READ) {
+	if (CURRENT->cmd == READ) {
 		cmd = "read";
 	} else {
-		printk(KERN_ERR "unknown command (%d)?!?",
-		       current_request->cmd);
-		goto error_out_lock;
+		printk(KERN_ERR "ps2mc: unknown command (%d)\n", CURRENT->cmd);
+		spin_lock_irqsave(&io_request_lock, flags);
+		end_request(0);
+		spin_unlock_irqrestore(&io_request_lock, flags);
+		goto repeat;
 	}
 
-	dev = current_request->rq_dev;
-	if (ps2mc_opened[PS2MC_PORT(dev)][PS2MC_SLOT(dev)] == 0)
+	dev = CURRENT->rq_dev;
+	if (atomic_read(&ps2mc_opened[PS2MC_PORT(dev)][PS2MC_SLOT(dev)]) == 0)
 		printk("ps2mc: %s dev=%x sect=%lx\n",
-		       cmd, dev, current_request->sector);
+		       cmd, dev, CURRENT->sector);
 
 	DPRINT(DBG_DEV, "%s sect=%lx, len=%ld, addr=%p\n",
-	       cmd, current_request->sector,
-	       current_request->current_nr_sectors,
-	       current_request->buffer);
+	       cmd, CURRENT->sector,
+	       CURRENT->current_nr_sectors,
+	       CURRENT->buffer);
 
 	res = -1;
 	if (ps2mc_blkrw_hook)
-		res = (*ps2mc_blkrw_hook)(current_request->cmd == READ ? 0 : 1,
-					  current_request->sector,
-					  current_request->buffer,
-					  current_request->current_nr_sectors);
-
-	spin_lock_irq(&io_request_lock);
-	current_request->next=CURRENT;
-	CURRENT=current_request;
+		res = (*ps2mc_blkrw_hook)(CURRENT->cmd == READ ? 0 : 1,
+					  CURRENT->sector,
+					  CURRENT->buffer,
+					  CURRENT->current_nr_sectors);
+	spin_lock_irqsave(io_request_lock, flags);
 	end_request(res == 0 ? 1 : 0);
+	spin_unlock_irqrestore(&io_request_lock, flags);
 
 	goto repeat;
-
-error_out_lock:
-	spin_lock_irq(&io_request_lock);
-	
-//error_out:
-	current_request->next=CURRENT;
-	CURRENT=current_request;
-	end_request(0);
-	goto repeat;
-}
-
-static ssize_t
-ps2mc_devread(struct file *filp, char *buffer, size_t count, loff_t *ppos)
-{
-	int res, n;
-	char zero[256];
-
-	memset(zero, 0, sizeof(zero));
-
-	res = 0;
-	while (0 < count) {
-		n = MIN(count, sizeof(zero));
-		if (copy_to_user(buffer, zero, n))
-			return res ? res : -EFAULT;
-		buffer += n;
-		count -= n;
-		res += n;
-	}
-	return res;
 }
 
 static int
@@ -350,16 +330,19 @@ ps2mc_devcheck(kdev_t dev)
 	int portslot = MINOR(dev);
 	int port = PS2MC_PORT(portslot);
 	int slot = PS2MC_SLOT(portslot);
+	int gen;
 	static int gens[PS2MC_NPORTS][PS2MC_NSLOTS];
 
-return (1);
+	if (port < 0 || PS2MC_NPORTS <= port ||
+	    slot < 0 || PS2MC_NSLOTS <= slot)
+	return (0);
 
-	if (0 <= port && port < PS2MC_NPORTS &&
-	    0 <= slot && slot < PS2MC_NSLOTS &&
-	    gens[port][slot] != ps2mc_cardgens[port][slot]) {
+	gen = atomic_read(&ps2mc_cardgens[port][slot]);
+	if (gens[port][slot] != gen) {
 		DPRINT(DBG_DEV, "card%d%d was changed\n", port, slot);
-		gens[port][slot] = ps2mc_cardgens[port][slot];
+		gens[port][slot] = gen;
 		return (1);
 	}
+
 	return (0);
 }

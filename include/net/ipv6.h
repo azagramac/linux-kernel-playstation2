@@ -1,10 +1,12 @@
+/* $USAGI: ipv6.h,v 1.17 2001/12/23 05:02:14 yoshfuji Exp $ */
+
 /*
  *	Linux INET6 implementation
  *
  *	Authors:
  *	Pedro Roque		<roque@di.fc.ul.pt>
  *
- *	$Id: ipv6.h,v 1.14 1998/10/03 09:36:45 davem Exp $
+ *	$Id: ipv6.h,v 1.23 2000/12/13 18:31:48 davem Exp $
  *
  *	This program is free software; you can redistribute it and/or
  *      modify it under the terms of the GNU General Public License
@@ -19,6 +21,8 @@
 #include <asm/hardirq.h>
 #include <net/ndisc.h>
 #include <net/flow.h>
+
+#define SIN6_LEN_RFC2133	24
 
 /*
  *	NextHeader field of IPv6 header
@@ -86,9 +90,31 @@ struct frag_hdr {
 
 #include <net/sock.h>
 
-extern struct ipv6_mib		ipv6_statistics;
-extern struct icmpv6_mib	icmpv6_statistics;
-extern struct udp_mib		udp_stats_in6;
+extern struct ipv6_mib		ipv6_statistics[NR_CPUS*2];
+#define IP6_INC_STATS(idev,field)	({if (idev) \
+						SNMP_INC_STATS(idev->stats.ipv6, field); \
+					  SNMP_INC_STATS(ipv6_statistics, field);})
+#define IP6_INC_STATS_BH(idev,field)	({if (idev) \
+						SNMP_INC_STATS(idev->stats.ipv6, field); \
+					  SNMP_INC_STATS_BH(ipv6_statistics, field);})
+#define IP6_INC_STATS_USER(idev,field) 	({if (idev) \
+						SNMP_INC_STATS(idev->stats.ipv6, field); \
+					SNMP_INC_STATS_USER(ipv6_statistics, field);})
+extern struct icmpv6_mib	icmpv6_statistics[NR_CPUS*2];
+#define ICMP6_INC_STATS(idev,field)	({if (idev) \
+						SNMP_INC_STATS(idev->stats.icmpv6, field); \
+					SNMP_INC_STATS(icmpv6_statistics, field);})
+#define ICMP6_INC_STATS_BH(idev,field)	({if (idev) \
+						SNMP_INC_STATS(idev->stats.icmpv6, field); \
+					SNMP_INC_STATS_BH(icmpv6_statistics, field);})
+#define ICMP6_INC_STATS_USER(idev,field) ({if (idev) \
+						SNMP_INC_STATS(idev->stats.icmpv6, field); \
+					SNMP_INC_STATS_USER(icmpv6_statistics, field);})
+extern struct udp_mib		udp_stats_in6[NR_CPUS*2];
+#define UDP6_INC_STATS(field)		SNMP_INC_STATS(udp_stats_in6, field)
+#define UDP6_INC_STATS_BH(field)	SNMP_INC_STATS_BH(udp_stats_in6, field)
+#define UDP6_INC_STATS_USER(field) 	SNMP_INC_STATS_USER(udp_stats_in6, field)
+extern atomic_t			inet6_sock_nr;
 
 struct ip6_ra_chain
 {
@@ -99,6 +125,7 @@ struct ip6_ra_chain
 };
 
 extern struct ip6_ra_chain	*ip6_ra_chain;
+extern rwlock_t ip6_ra_lock;
 
 /*
    This structure is prepared by protocol, when parsing
@@ -124,6 +151,43 @@ struct ipv6_txoptions
 	/* Option buffer, as read by IPV6_PKTOPTIONS, starts here. */
 };
 
+struct ip6_flowlabel
+{
+	struct ip6_flowlabel	*next;
+	u32			label;
+	struct in6_addr		dst;
+	struct ipv6_txoptions	*opt;
+	atomic_t		users;
+	u32			linger;
+	u8			share;
+	u32			owner;
+	unsigned long		lastuse;
+	unsigned long		expires;
+};
+
+#define IPV6_FLOWINFO_MASK	__constant_htonl(0x0FFFFFFF)
+#define IPV6_FLOWLABEL_MASK	__constant_htonl(0x000FFFFF)
+
+struct ipv6_fl_socklist
+{
+	struct ipv6_fl_socklist	*next;
+	struct ip6_flowlabel	*fl;
+};
+
+extern struct ip6_flowlabel	*fl6_sock_lookup(struct sock *sk, u32 label);
+extern struct ipv6_txoptions	*fl6_merge_options(struct ipv6_txoptions * opt_space,
+						   struct ip6_flowlabel * fl,
+						   struct ipv6_txoptions * fopt);
+extern void			fl6_free_socklist(struct sock *sk);
+extern int			ipv6_flowlabel_opt(struct sock *sk, char *optval, int optlen);
+extern void			ip6_flowlabel_init(void);
+extern void			ip6_flowlabel_cleanup(void);
+
+static inline void fl6_sock_release(struct ip6_flowlabel *fl)
+{
+	if (fl)
+		atomic_dec(&fl->users);
+}
 
 extern int 			ip6_ra_control(struct sock *sk, int sel,
 					       void (*destructor)(struct sock *));
@@ -131,13 +195,16 @@ extern int 			ip6_ra_control(struct sock *sk, int sel,
 
 extern int			ip6_call_ra_chain(struct sk_buff *skb, int sel);
 
-extern u8 *			ipv6_reassembly(struct sk_buff **skb, u8 *nhptr);
+extern int			ipv6_reassembly(struct sk_buff **skb, int);
 
-extern u8 *			ipv6_parse_hopopts(struct sk_buff *skb, u8 *nhptr);
+extern int			ipv6_parse_hopopts(struct sk_buff *skb, int);
 
-extern u8 *			ipv6_parse_exthdrs(struct sk_buff **skb, u8 *nhptr);
+extern int			ipv6_parse_exthdrs(struct sk_buff **skb, int);
 
 extern struct ipv6_txoptions *  ipv6_dup_options(struct sock *sk, struct ipv6_txoptions *opt);
+
+extern int ip6_frag_nqueues;
+extern atomic_t ip6_frag_mem;
 
 #define IPV6_FRAG_TIMEOUT	(60*HZ)		/* 60 seconds */
 
@@ -153,23 +220,70 @@ typedef int		(*inet_getfrag_t) (const void *data,
 
 extern int		ipv6_addr_type(struct in6_addr *addr);
 
-extern __inline__ int ipv6_addr_scope(struct in6_addr *addr)
+static inline int ipv6_addr_scope(struct in6_addr *addr)
 {
 	return ipv6_addr_type(addr) & IPV6_ADDR_SCOPE_MASK;
 }
 
-extern __inline__ int ipv6_addr_cmp(struct in6_addr *a1, struct in6_addr *a2)
+static inline int ipv6_addr_cmp(struct in6_addr *a1, struct in6_addr *a2)
 {
 	return memcmp((void *) a1, (void *) a2, sizeof(struct in6_addr));
 }
 
-extern __inline__ void ipv6_addr_copy(struct in6_addr *a1, struct in6_addr *a2)
+/* find 1st bit in difference between the 2 addrs */
+static inline int ipv6_addr_diff(const struct in6_addr *a1, const struct in6_addr *a2)
+{
+	/* find 1st bit in difference between the 2 addrs.
+
+           See comment in ipv6_addr_diff: bit may be an invalid value,
+           but if it is >= plen, the value is ignored in any case.
+         */
+
+	int i;
+	for (i = 0; i < 4; i++) {
+		u32 xb = a1->s6_addr32[i] ^ a2->s6_addr32[i];
+		if (xb) {
+			int j = 31;
+			xb = ntohl(xb);
+			while ((xb & (1 << j)) == 0)
+				j--;
+			return (i * 32 + 31 - j);
+		}
+	}
+	return 128;
+}
+
+/* compare ipv6 address prefix (0 vs !0) */
+static inline int ipv6_prefix_cmp(const struct in6_addr *a1, const struct in6_addr *a2, int plen)
+{
+	int w, b;
+
+	if (plen > 128)
+		plen = 128;
+	if (plen <= 0)
+		return 0;
+
+	w = plen >> 5;		/* num of whole u32 in prefix */
+	b = plen & 0x1f;	/* num of bits in incomplete u32 in prefix */
+
+	if (w) {
+		if (memcmp(a1, a2, w << 2))
+			return !0;
+	}
+	if (b) {
+		u32 mask = htonl(~0 << (32 - b));
+		return (a1->s6_addr32[w] ^ a2->s6_addr32[w]) & mask;
+	}
+	return 0;
+}
+
+static inline void ipv6_addr_copy(struct in6_addr *a1, struct in6_addr *a2)
 {
 	memcpy((void *) a1, (void *) a2, sizeof(struct in6_addr));
 }
 
 #ifndef __HAVE_ARCH_ADDR_SET
-extern __inline__ void ipv6_addr_set(struct in6_addr *addr, 
+static inline void ipv6_addr_set(struct in6_addr *addr, 
 				     __u32 w1, __u32 w2,
 				     __u32 w3, __u32 w4)
 {
@@ -180,18 +294,30 @@ extern __inline__ void ipv6_addr_set(struct in6_addr *addr,
 }
 #endif
 
-extern __inline__ int ipv6_addr_any(struct in6_addr *a)
+static inline int ipv6_addr_any(struct in6_addr *a)
 {
 	return ((a->s6_addr32[0] | a->s6_addr32[1] | 
 		 a->s6_addr32[2] | a->s6_addr32[3] ) == 0); 
 }
 
-extern __inline__ int gfp_any(void)
+static void inline ipv6_addr_prefix(struct in6_addr *prefix,
+				    const struct in6_addr *addr, int plen)
 {
-	int pri = GFP_KERNEL;
-	if (in_interrupt())
-		pri = GFP_ATOMIC;
-	return pri;
+	int ncopy, nbits;
+
+	if (plen <= 0)
+		return;
+	if (plen > 128)
+		plen = 128;
+
+	ncopy = plen >> 3;
+	nbits = plen & 7;
+
+	memcpy(prefix, addr, ncopy);
+	if (ncopy < 16)
+		memset(&prefix->s6_addr[ncopy], 0, 16 - ncopy);
+	if (nbits)
+		prefix->s6_addr[ncopy] = addr->s6_addr[ncopy] & (0xff00 >> nbits);
 }
 
 /*
@@ -203,7 +329,7 @@ extern __inline__ int gfp_any(void)
  */
 
 extern int			ipv6_rcv(struct sk_buff *skb, 
-					 struct device *dev, 
+					 struct net_device *dev, 
 					 struct packet_type *pt);
 
 /*
@@ -216,7 +342,7 @@ extern int			ip6_xmit(struct sock *sk,
 
 extern int			ip6_nd_hdr(struct sock *sk,
 					   struct sk_buff *skb,
-					   struct device *dev,
+					   struct net_device *dev,
 					   struct in6_addr *saddr,
 					   struct in6_addr *daddr,
 					   int proto, int len);
@@ -227,7 +353,7 @@ extern int			ip6_build_xmit(struct sock *sk,
 					       struct flowi *fl,
 					       unsigned length,
 					       struct ipv6_txoptions *opt,
-					       int hlimit, int flags);
+					       int hlimit, int tclass, int flags);
 
 /*
  *	skb processing functions
@@ -258,8 +384,9 @@ extern void			ipv6_push_frag_opts(struct sk_buff *skb,
 						    struct ipv6_txoptions *opt,
 						    u8 *proto);
 
-extern u8 *			ipv6_skip_exthdr(struct ipv6_opt_hdr *hdr, 
+extern int			ipv6_skip_exthdr(struct sk_buff *, int start,
 					         u8 *nexthdrp, int len);
+extern int 			ipv6_ext_hdr(u8 nexthdr);
 
 extern struct ipv6_txoptions *	ipv6_invert_rthdr(struct sock *sk,
 						  struct ipv6_rt_hdr *hdr);
@@ -288,6 +415,9 @@ extern int 			ipv6_recv_error(struct sock *sk, struct msghdr *msg, int len);
 extern void			ipv6_icmp_error(struct sock *sk, struct sk_buff *skb, int err, u16 port,
 						u32 info, u8 *payload);
 extern void			ipv6_local_error(struct sock *sk, int err, struct flowi *fl, u32 info);
+
+/* for MIPL */
+extern struct net_proto_family inet6_family_ops;
 
 #endif /* __KERNEL__ */
 #endif /* _NET_IPV6_H */

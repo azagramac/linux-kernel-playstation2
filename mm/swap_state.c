@@ -13,325 +13,222 @@
 #include <linux/swapctl.h>
 #include <linux/init.h>
 #include <linux/pagemap.h>
+#include <linux/smp_lock.h>
+#include <linux/trace.h>
 
 #include <asm/pgtable.h>
 
-/* 
- * Keep a reserved false inode which we will use to mark pages in the
- * page cache are acting as swap cache instead of file cache. 
- *
- * We only need a unique pointer to satisfy the page cache, but we'll
- * reserve an entire zeroed inode structure for the purpose just to
- * ensure that any mistaken dereferences of this structure cause a
- * kernel oops.
+/*
+ * We may have stale swap cache pages in memory: notice
+ * them here and get rid of the unnecessary final write.
  */
-struct inode swapper_inode;
+static int swap_writepage(struct page *page)
+{
+	if (remove_exclusive_swap_page(page)) {
+		UnlockPage(page);
+		return 0;
+	}
+
+	TRACE_MEMORY(TRACE_EV_MEMORY_SWAP_OUT, (unsigned long) page);
+
+	rw_swap_page(WRITE, page);
+	return 0;
+}
+
+static struct address_space_operations swap_aops = {
+	writepage: swap_writepage,
+	sync_page: block_sync_page,
+};
+
+struct address_space swapper_space = {
+	LIST_HEAD_INIT(swapper_space.clean_pages),
+	LIST_HEAD_INIT(swapper_space.dirty_pages),
+	LIST_HEAD_INIT(swapper_space.locked_pages),
+	0,				/* nrpages	*/
+	&swap_aops,
+};
 
 #ifdef SWAP_CACHE_INFO
-unsigned long swap_cache_add_total = 0;
-unsigned long swap_cache_del_total = 0;
-unsigned long swap_cache_find_total = 0;
-unsigned long swap_cache_find_success = 0;
+#define INC_CACHE_INFO(x)	(swap_cache_info.x++)
+
+static struct {
+	unsigned long add_total;
+	unsigned long del_total;
+	unsigned long find_success;
+	unsigned long find_total;
+	unsigned long noent_race;
+	unsigned long exist_race;
+} swap_cache_info;
 
 void show_swap_cache_info(void)
 {
-	printk("Swap cache: add %ld, delete %ld, find %ld/%ld\n",
-		swap_cache_add_total, 
-		swap_cache_del_total,
-		swap_cache_find_success, swap_cache_find_total);
+	printk("Swap cache: add %lu, delete %lu, find %lu/%lu, race %lu+%lu\n",
+		swap_cache_info.add_total, swap_cache_info.del_total,
+		swap_cache_info.find_success, swap_cache_info.find_total,
+		swap_cache_info.noent_race, swap_cache_info.exist_race);
 }
+#else
+#define INC_CACHE_INFO(x)	do { } while (0)
 #endif
 
-int add_to_swap_cache(struct page *page, unsigned long entry)
+int add_to_swap_cache(struct page *page, swp_entry_t entry)
 {
-#ifdef SWAP_CACHE_INFO
-	swap_cache_add_total++;
-#endif
-#ifdef DEBUG_SWAP
-	printk("DebugVM: add_to_swap_cache(%08lx count %d, entry %08lx)\n",
-	       page_address(page), atomic_read(&page->count), entry);
-#endif
-	if (PageTestandSetSwapCache(page)) {
-		printk(KERN_ERR "swap_cache: replacing non-empty entry %08lx "
-		       "on page %08lx\n",
-		       page->offset, page_address(page));
-		return 0;
+	if (page->mapping)
+		BUG();
+	if (!swap_duplicate(entry)) {
+		INC_CACHE_INFO(noent_race);
+		return -ENOENT;
 	}
-	if (page->inode) {
-		printk(KERN_ERR "swap_cache: replacing page-cached entry "
-		       "on page %08lx\n", page_address(page));
-		return 0;
+	if (add_to_page_cache_unique(page, &swapper_space, entry.val,
+			page_hash(&swapper_space, entry.val)) != 0) {
+		swap_free(entry);
+		INC_CACHE_INFO(exist_race);
+		return -EEXIST;
 	}
-	atomic_inc(&page->count);
-	page->inode = &swapper_inode;
-	page->offset = entry;
-	add_page_to_hash_queue(page, &swapper_inode, entry);
-	add_page_to_inode_queue(&swapper_inode, page);
-	return 1;
+	if (!PageLocked(page))
+		BUG();
+	if (!PageSwapCache(page))
+		BUG();
+	INC_CACHE_INFO(add_total);
+	return 0;
 }
-
-/*
- * Verify that a swap entry is valid and increment its swap map count.
- *
- * Note: if swap_map[] reaches SWAP_MAP_MAX the entries are treated as
- * "permanent", but will be reclaimed by the next swapoff.
- */
-int swap_duplicate(unsigned long entry)
-{
-	struct swap_info_struct * p;
-	unsigned long offset, type;
-	int result = 0;
-
-	if (!entry)
-		goto out;
-	type = SWP_TYPE(entry);
-	if (type & SHM_SWP_TYPE)
-		goto out;
-	if (type >= nr_swapfiles)
-		goto bad_file;
-	p = type + swap_info;
-	offset = SWP_OFFSET(entry);
-	if (offset >= p->max)
-		goto bad_offset;
-	if (!p->swap_map[offset])
-		goto bad_unused;
-	/*
-	 * Entry is valid, so increment the map count.
-	 */
-	if (p->swap_map[offset] < SWAP_MAP_MAX)
-		p->swap_map[offset]++;
-	else {
-		static int overflow = 0;
-		if (overflow++ < 5)
-			printk(KERN_WARNING
-				"swap_duplicate: entry %08lx map count=%d\n",
-				entry, p->swap_map[offset]);
-		p->swap_map[offset] = SWAP_MAP_MAX;
-	}
-	result = 1;
-#ifdef DEBUG_SWAP
-	printk("DebugVM: swap_duplicate(entry %08lx, count now %d)\n",
-	       entry, p->swap_map[offset]);
-#endif
-out:
-	return result;
-
-bad_file:
-	printk(KERN_ERR
-		"swap_duplicate: entry %08lx, nonexistent swap file\n", entry);
-	goto out;
-bad_offset:
-	printk(KERN_ERR
-		"swap_duplicate: entry %08lx, offset exceeds max\n", entry);
-	goto out;
-bad_unused:
-	printk(KERN_ERR
-		"swap_duplicate at %8p: entry %08lx, unused page\n", 
-	       __builtin_return_address(0), entry);
-	goto out;
-}
-
-int swap_count(unsigned long entry)
-{
-	struct swap_info_struct * p;
-	unsigned long offset, type;
-	int retval = 0;
-
-	if (!entry)
-		goto bad_entry;
-	type = SWP_TYPE(entry);
-	if (type & SHM_SWP_TYPE)
-		goto out;
-	if (type >= nr_swapfiles)
-		goto bad_file;
-	p = type + swap_info;
-	offset = SWP_OFFSET(entry);
-	if (offset >= p->max)
-		goto bad_offset;
-	if (!p->swap_map[offset])
-		goto bad_unused;
-	retval = p->swap_map[offset];
-#ifdef DEBUG_SWAP
-	printk("DebugVM: swap_count(entry %08lx, count %d)\n",
-	       entry, retval);
-#endif
-out:
-	return retval;
-
-bad_entry:
-	printk(KERN_ERR "swap_count: null entry!\n");
-	goto out;
-bad_file:
-	printk(KERN_ERR
-	       "swap_count: entry %08lx, nonexistent swap file!\n", entry);
-	goto out;
-bad_offset:
-	printk(KERN_ERR
-	       "swap_count: entry %08lx, offset exceeds max!\n", entry);
-	goto out;
-bad_unused:
-	printk(KERN_ERR
-	       "swap_count at %8p: entry %08lx, unused page!\n", 
-	       __builtin_return_address(0), entry);
-	goto out;
-}
-
-static inline void remove_from_swap_cache(struct page *page)
-{
-	if (!page->inode) {
-		printk ("VM: Removing swap cache page with zero inode hash "
-			"on page %08lx\n", page_address(page));
-		return;
-	}
-	if (page->inode != &swapper_inode) {
-		printk ("VM: Removing swap cache page with wrong inode hash "
-			"on page %08lx\n", page_address(page));
-	}
-
-#ifdef DEBUG_SWAP
-	printk("DebugVM: remove_from_swap_cache(%08lx count %d)\n",
-	       page_address(page), atomic_read(&page->count));
-#endif
-	PageClearSwapCache (page);
-	remove_inode_page(page);
-}
-
 
 /*
  * This must be called only on pages that have
  * been verified to be in the swap cache.
  */
+void __delete_from_swap_cache(struct page *page)
+{
+	if (!PageLocked(page))
+		BUG();
+	if (!PageSwapCache(page))
+		BUG();
+	ClearPageDirty(page);
+	__remove_inode_page(page);
+	INC_CACHE_INFO(del_total);
+}
+
+/*
+ * This must be called only on pages that have
+ * been verified to be in the swap cache and locked.
+ * It will never put the page into the free list,
+ * the caller has a reference on the page.
+ */
 void delete_from_swap_cache(struct page *page)
 {
-	long entry = page->offset;
+	swp_entry_t entry;
 
-#ifdef SWAP_CACHE_INFO
-	swap_cache_del_total++;
-#endif
-#ifdef DEBUG_SWAP
-	printk("DebugVM: delete_from_swap_cache(%08lx count %d, "
-	       "entry %08lx)\n",
-	       page_address(page), atomic_read(&page->count), entry);
-#endif
-	remove_from_swap_cache (page);
-	swap_free (entry);
+	if (!PageLocked(page))
+		BUG();
+
+	block_flushpage(page, 0);
+
+	entry.val = page->index;
+
+	spin_lock(&pagecache_lock);
+	__delete_from_swap_cache(page);
+	spin_unlock(&pagecache_lock);
+
+	swap_free(entry);
+	page_cache_release(page);
 }
 
 /* 
  * Perform a free_page(), also freeing any swap cache associated with
- * this page if it is the last user of the page. 
+ * this page if it is the last user of the page. Can not do a lock_page,
+ * as we are holding the page_table_lock spinlock.
  */
-
-void free_page_and_swap_cache(unsigned long addr)
+void free_page_and_swap_cache(struct page *page)
 {
-	struct page *page = mem_map + MAP_NR(addr);
-
 	/* 
-	 * If we are the only user, then free up the swap cache. 
+	 * If we are the only user, then try to free up the swap cache. 
+	 * 
+	 * Its ok to check for PageSwapCache without the page lock
+	 * here because we are going to recheck again inside 
+	 * exclusive_swap_page() _with_ the lock. 
+	 * 					- Marcelo
 	 */
-	if (PageSwapCache(page) && !is_page_shared(page)) {
-		delete_from_swap_cache(page);
+	if (PageSwapCache(page) && !TryLockPage(page)) {
+		remove_exclusive_swap_page(page);
+		UnlockPage(page);
 	}
-	
-	__free_page(page);
+	page_cache_release(page);
 }
 
-
 /*
- * Lookup a swap entry in the swap cache.  We need to be careful about
- * locked pages.  A found page will be returned with its refcount
- * incremented.
+ * Lookup a swap entry in the swap cache. A found page will be returned
+ * unlocked and with its refcount incremented - we rely on the kernel
+ * lock getting page table operations atomic even if we drop the page
+ * lock before returning.
  */
-
-struct page * lookup_swap_cache(unsigned long entry)
+struct page * lookup_swap_cache(swp_entry_t entry)
 {
 	struct page *found;
 
-#ifdef SWAP_CACHE_INFO
-	swap_cache_find_total++;
-#endif
-	while (1) {
-		found = find_page(&swapper_inode, entry);
-		if (!found)
-			return 0;
-		if (found->inode != &swapper_inode || !PageSwapCache(found))
-			goto out_bad;
-		if (!PageLocked(found)) {
-#ifdef SWAP_CACHE_INFO
-			swap_cache_find_success++;
-#endif
-			return found;
-		}
-		__free_page(found);
-		__wait_on_page(found);
-	}
-
-out_bad:
-	printk (KERN_ERR "VM: Found a non-swapper swap page!\n");
-	__free_page(found);
-	return 0;
+	found = find_get_page(&swapper_space, entry.val);
+	/*
+	 * Unsafe to assert PageSwapCache and mapping on page found:
+	 * if SMP nothing prevents swapoff from deleting this page from
+	 * the swap cache at this moment.  find_lock_page would prevent
+	 * that, but no need to change: we _have_ got the right page.
+	 */
+	INC_CACHE_INFO(find_total);
+	if (found)
+		INC_CACHE_INFO(find_success);
+	return found;
 }
 
 /* 
  * Locate a page of swap in physical memory, reserving swap cache space
- * and reading the disk if it is not already cached.  If wait==0, we are
- * only doing readahead, so don't worry if the page is already locked.
- *
+ * and reading the disk if it is not already cached.
  * A failure return means that either the page allocation failed or that
  * the swap entry is no longer in use.
  */
-
-struct page * read_swap_cache_async(unsigned long entry, int wait)
+struct page * read_swap_cache_async(swp_entry_t entry)
 {
-	struct page *found_page = 0, *new_page;
-	unsigned long new_page_addr;
-	
-#ifdef DEBUG_SWAP
-	printk("DebugVM: read_swap_cache_async entry %08lx%s\n",
-	       entry, wait ? ", wait" : "");
-#endif
-	/*
-	 * Make sure the swap entry is still in use.
-	 */
-	if (!swap_duplicate(entry))	/* Account for the swap cache */
-		goto out;
-	/*
-	 * Look for the page in the swap cache.
-	 */
-	found_page = lookup_swap_cache(entry);
-	if (found_page)
-		goto out_free_swap;
+	struct page *found_page, *new_page = NULL;
+	int err;
 
-	new_page_addr = __get_free_page(GFP_USER);
-	if (!new_page_addr)
-		goto out_free_swap;	/* Out of memory */
-	new_page = mem_map + MAP_NR(new_page_addr);
+	do {
+		/*
+		 * First check the swap cache.  Since this is normally
+		 * called after lookup_swap_cache() failed, re-calling
+		 * that would confuse statistics: use find_get_page()
+		 * directly.
+		 */
+		found_page = find_get_page(&swapper_space, entry.val);
+		if (found_page)
+			break;
 
-	/*
-	 * Check the swap cache again, in case we stalled above.
-	 */
-	found_page = lookup_swap_cache(entry);
-	if (found_page)
-		goto out_free_page;
-	/* 
-	 * Add it to the swap cache and read its contents.
-	 */
-	if (!add_to_swap_cache(new_page, entry))
-		goto out_free_page;
+		/*
+		 * Get a new page to read into from swap.
+		 */
+		if (!new_page) {
+			new_page = alloc_page(GFP_HIGHUSER);
+			if (!new_page)
+				break;		/* Out of memory */
+		}
 
-	set_bit(PG_locked, &new_page->flags);
-	rw_swap_page(READ, entry, (char *) new_page_addr, wait);
-#ifdef DEBUG_SWAP
-	printk("DebugVM: read_swap_cache_async created "
-	       "entry %08lx at %p\n",
-	       entry, (char *) page_address(new_page));
-#endif
-	return new_page;
+		/*
+		 * Associate the page with swap entry in the swap cache.
+		 * May fail (-ENOENT) if swap entry has been freed since
+		 * our caller observed it.  May fail (-EEXIST) if there
+		 * is already a page associated with this entry in the
+		 * swap cache: added by a racing read_swap_cache_async,
+		 * or by try_to_swap_out (or shmem_writepage) re-using
+		 * the just freed swap entry for an existing page.
+		 */
+		err = add_to_swap_cache(new_page, entry);
+		if (!err) {
+			/*
+			 * Initiate read into locked page and return.
+			 */
+			rw_swap_page(READ, new_page);
+			return new_page;
+		}
+	} while (err != -ENOENT);
 
-out_free_page:
-	__free_page(new_page);
-out_free_swap:
-	swap_free(entry);
-out:
+	if (new_page)
+		page_cache_release(new_page);
 	return found_page;
 }

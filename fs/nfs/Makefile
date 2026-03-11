@@ -8,13 +8,13 @@
 # Note 2! The CFLAGS definitions are now in the main makefile.
 
 O_TARGET := nfs.o
-O_OBJS   := inode.o file.o read.o write.o dir.o symlink.o proc.o \
-	    nfs2xdr.o
 
-ifdef CONFIG_ROOT_NFS
-  O_OBJS += nfsroot.o mount_clnt.o
-endif
+obj-y    := dir.o file.o flushd.o inode.o nfs2xdr.o pagelist.o proc.o \
+	    read.o symlink.o unlink.o write.o
 
-M_OBJS   := $(O_TARGET)
+obj-$(CONFIG_ROOT_NFS) += nfsroot.o mount_clnt.o      
+obj-$(CONFIG_NFS_V3) += nfs3proc.o nfs3xdr.o
+
+obj-m   := $(O_TARGET)
 
 include $(TOPDIR)/Rules.make

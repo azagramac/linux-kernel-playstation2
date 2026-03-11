@@ -59,6 +59,7 @@ struct rt6_info
 
 #define rt6i_dev			u.dst.dev
 #define rt6i_nexthop			u.dst.neighbour
+#define rt6i_expires			u.dst.expires
 
 	struct fib6_node		*rt6i_node;
 
@@ -67,7 +68,6 @@ struct rt6_info
 	u32				rt6i_flags;
 	u32				rt6i_metric;
 	u8				rt6i_hoplimit;
-	unsigned long			rt6i_expires;
 	atomic_t			rt6i_ref;
 
 	union {
@@ -94,20 +94,25 @@ struct fib6_walker_t
 };
 
 extern struct fib6_walker_t fib6_walker_list;
+extern rwlock_t fib6_walker_lock;
 
-extern __inline__ void fib6_walker_link(struct fib6_walker_t *w)
+static inline void fib6_walker_link(struct fib6_walker_t *w)
 {
+	write_lock_bh(&fib6_walker_lock);
 	w->next = fib6_walker_list.next;
 	w->prev = &fib6_walker_list;
 	w->next->prev = w;
 	w->prev->next = w;
+	write_unlock_bh(&fib6_walker_lock);
 }
 
-extern __inline__ void fib6_walker_unlink(struct fib6_walker_t *w)
+static inline void fib6_walker_unlink(struct fib6_walker_t *w)
 {
+	write_lock_bh(&fib6_walker_lock);
 	w->next->prev = w->prev;
 	w->prev->next = w->next;
 	w->prev = w->next = w;
+	write_unlock_bh(&fib6_walker_lock);
 }
 
 struct rt6_statistics {
@@ -173,5 +178,6 @@ extern void			fib6_run_gc(unsigned long dummy);
 
 extern void			fib6_gc_cleanup(void);
 
+extern void			fib6_init(void);
 #endif
 #endif

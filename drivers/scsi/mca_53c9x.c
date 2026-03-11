@@ -34,7 +34,7 @@
 #include <linux/delay.h>
 #include <linux/types.h>
 #include <linux/string.h>
-#include <linux/malloc.h>
+#include <linux/slab.h>
 #include <linux/blk.h>
 #include <linux/proc_fs.h>
 #include <linux/stat.h>
@@ -68,7 +68,7 @@ static void dma_led_off(struct NCR_ESP *);
  *  53c9x via PIO.
  */
 
-volatile unsigned char cmd_buffer[16];
+static volatile unsigned char cmd_buffer[16];
 
 /*
  * We keep the structure that is used to access the registers on the 53c9x
@@ -156,6 +156,8 @@ int mca_esp_detect(Scsi_Host_Template *tpnt)
 			 "NCR 53c9x SCSI", esp_intr))
 			{
 				printk("Unable to request IRQ %d.\n", esp->irq);
+				esp_deallocate(esp);
+				scsi_unregister(esp->ehost);
 				return 0;
 			}
 
@@ -163,6 +165,8 @@ int mca_esp_detect(Scsi_Host_Template *tpnt)
 				printk("Unable to request DMA channel %d.\n",
 				 esp->dma);
 				free_irq(esp->irq, esp_intr);
+				esp_deallocate(esp);
+				scsi_unregister(esp->ehost);
 				return 0;
 			}
 
@@ -259,7 +263,7 @@ int mca_esp_release(struct Scsi_Host *host)
 	struct NCR_ESP *esp = (struct NCR_ESP *)host->hostdata;
 	unsigned char tmp_byte;
 
-
+	esp_deallocate(esp);
 	/*
 	 * Tell the 86C01 to stop sending interrupts
 	 */
@@ -271,7 +275,7 @@ int mca_esp_release(struct Scsi_Host *host)
 	free_irq(esp->irq, esp_intr);
 	free_dma(esp->dma);
 
-	mca_mark_as_unused(esp->eregs->slot);
+	mca_mark_as_unused(esp->slot);
 
 	return 0;
 }
@@ -415,10 +419,8 @@ static void dma_led_off(struct NCR_ESP *esp)
 	outb(inb(PS2_SYS_CTR) & 0x3f, PS2_SYS_CTR);
 }
 
-#ifdef MODULE
-Scsi_Host_Template driver_template = MCA_53C9X;
+static Scsi_Host_Template driver_template = MCA_53C9X;
 #include "scsi_module.c"
-#endif
 
 /*
  * OK, here's the goods I promised.  The NCR 86C01 is an MCA interface chip 

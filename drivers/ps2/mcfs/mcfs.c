@@ -1,17 +1,17 @@
 /*
  *
- *        Copyright (C) 2000  Sony Computer Entertainment Inc.
+ *        Copyright (C) 2000, 2002  Sony Computer Entertainment Inc.
  *
  * This file is subject to the terms and conditions of the GNU General
  * Public License Version 2. See the file "COPYING" in the main
  * directory of this archive for more details.
  *
- * $Id: mcfs.c,v 1.11 2000/10/12 12:23:57 takemura Exp $
+ * $Id: mcfs.c,v 1.1.2.5 2002/07/11 04:25:26 takemura Exp $
  */
 #include <linux/module.h>
 #include <linux/kernel.h>
 #include <linux/init.h>
-#include <linux/malloc.h>
+#include <linux/slab.h>
 #include <linux/interrupt.h>
 #include <linux/soundcard.h>
 #include <linux/autoconf.h>
@@ -21,40 +21,54 @@
 #include "mcfs_debug.h"
 
 unsigned long ps2mcfs_debug = 0;
+static unsigned long oldflags;
+
 extern int (*ps2mc_blkrw_hook)(int, int, void*, int);
 
 MODULE_PARM(ps2mcfs_debug, "i");
 
 char *ps2mcfs_basedir = PS2MC_BASEDIR;
+ps2sif_lock_t *ps2mcfs_lock;
 
-static struct file_system_type ps2mcfs_fs_type = {
-	"ps2mcfs", 
-	FS_REQUIRES_DEV /* FS_NO_DCACHE doesn't work correctly */,
-	ps2mcfs_read_super, 
-	NULL
-};
+static DECLARE_FSTYPE_DEV(ps2mcfs_fs_type, "ps2mcfs",  ps2mcfs_read_super);
 
 /* wacthing thread stuff */
-static struct semaphore *thread_sem = NULL;
+static struct completion thread_comp;
 static struct task_struct *thread_task = NULL;
-static struct wait_queue *thread_wq = NULL;
+static DECLARE_WAIT_QUEUE_HEAD(thread_wq);
 
 static int ps2mcfs_init(void);
-static void ps2mcfs_cleanup(void);
+void ps2mcfs_cleanup(void);
 static int ps2mcfs_thread(void *);
 
-static int
+static int __init
 ps2mcfs_init()
 {
 	TRACE("ps2mcfs_init()\n");
 	printk("PlayStation 2 Memory Card file system\n");
+	init_completion(&thread_comp);
+
+	if ((ps2mcfs_lock = ps2sif_getlock(PS2LOCK_MC)) == NULL) {
+		printk(KERN_ERR "ps2mcfs: Can't get lock\n");
+		return (-1);
+	}
+#ifdef PS2MCFS_DEBUG
+	if (ps2mcfs_debug & DBG_LOCK) {
+		oldflags = ps2sif_getlockflags(ps2mcfs_lock);
+		ps2sif_setlockflags(ps2mcfs_lock,
+				    (oldflags | PS2LOCK_FLAG_DEBUG));
+	}
+#endif
+
+	if (ps2sif_lock_interruptible(ps2mcfs_lock, "mcfs init") < 0)
+		return (-1);
 
 	if (ps2mcfs_init_filebuf() < 0 ||
 	    ps2mcfs_init_pathcache() < 0 ||
 	    ps2mcfs_init_fdcache() < 0 ||
 	    ps2mcfs_init_dirent() < 0 ||
 	    ps2mcfs_init_root() < 0)
-		return -1;
+		goto error;
 
 	/*
 	 * hook block device read/write routine
@@ -65,24 +79,33 @@ ps2mcfs_init()
 	/*
 	 * create and start thread
 	 */
-	{
-            struct semaphore sem = MUTEX_LOCKED;
-            
-            thread_sem = &sem;
-	    kernel_thread(ps2mcfs_thread, NULL, 0);
-
-	    /* wait the thread ready */
-            down(&sem);
-            thread_sem = NULL;
-	}
+	kernel_thread(ps2mcfs_thread, NULL, 0);
+	wait_for_completion(&thread_comp);	/* wait the thread ready */
                 
-	return register_filesystem(&ps2mcfs_fs_type);
+	if (register_filesystem(&ps2mcfs_fs_type) < 0)
+		goto error;
+
+	ps2sif_unlock(ps2mcfs_lock);
+
+	return (0);
+
+ error:
+	ps2mcfs_cleanup();
+	ps2sif_unlock(ps2mcfs_lock);
+
+	return (-1);
 }
 
-static void
+void
 ps2mcfs_cleanup()
 {
 	TRACE("ps2mcfs_cleanup()\n");
+
+	ps2sif_lock(ps2mcfs_lock, "mcfs cleanup");
+#ifdef PS2MCFS_DEBUG
+	if (ps2mcfs_debug & DBG_LOCK)
+		ps2sif_setlockflags(ps2mcfs_lock, oldflags);
+#endif
 
 	/*
 	 * un-hook block device read/write routine
@@ -94,14 +117,8 @@ ps2mcfs_cleanup()
 	 * stop the thread
 	 */
 	if (thread_task != NULL) {
-            struct semaphore sem = MUTEX_LOCKED;
-            
-            thread_sem = &sem;
             send_sig(SIGKILL, thread_task, 1);
-
-	    /* wait the thread exit */
-            down(&sem);
-            thread_sem = NULL;
+	    wait_for_completion(&thread_comp);	/* wait the thread exit */
 	}
 
 	unregister_filesystem(&ps2mcfs_fs_type);
@@ -109,7 +126,15 @@ ps2mcfs_cleanup()
 	ps2mcfs_exit_pathcache();
 	ps2mcfs_exit_fdcache();
 	ps2mcfs_exit_filebuf();
+	ps2sif_unlock(ps2mcfs_lock);
 }
+
+module_init(ps2mcfs_init);
+module_exit(ps2mcfs_cleanup);
+
+MODULE_AUTHOR("Sony Computer Entertainment Inc.");
+MODULE_DESCRIPTION("PlayStation 2 memory card filesystem");
+MODULE_LICENSE("GPL");
 
 static int
 ps2mcfs_thread(void *arg)
@@ -118,41 +143,25 @@ ps2mcfs_thread(void *arg)
 	DPRINT(DBG_INFO, "start thread\n");
 
 	lock_kernel();
-
-	/*
-	 * If we were started as result of loading a module, close all of the
-	 * user space pages.  We don't need them, and if we didn't close them
-	 * they would be locked into memory.
-	 */
-	exit_mm(current);
-
-	current->session = 1;
-	current->pgrp = 1;
-
-        /*
-         * FIXME this is still a child process of the one that did the insmod.
-         * This needs to be attached to task[0] instead.
-         */
+	/* get rid of all our resources related to user space */
+	daemonize();
 	siginitsetinv(&current->blocked,
 		      sigmask(SIGKILL)|sigmask(SIGINT)|sigmask(SIGTERM));
-        current->fs->umask = 0;
-
-	/*
-	 * Set the name of this process.
-	 */
+	/* Set the name of this process. */
 	sprintf(current->comm, "ps2mcfs");
-        
 	unlock_kernel();
 
 	thread_task = current;
-	if (thread_sem != NULL)
-		up(thread_sem); /* notify that we are ready */
+	complete(&thread_comp); /* notify that we are ready */
 
 	/*
 	 * loop
 	 */
 	while(1) {
-		ps2mcfs_check_fd();
+		if (ps2sif_lock_interruptible(ps2mcfs_lock, "mcfs_thread")==0){
+			ps2mcfs_check_fd();
+			ps2sif_unlock(ps2mcfs_lock);
+		}
 
 		interruptible_sleep_on_timeout(&thread_wq,
 					       PS2MCFS_CHECK_INTERVAL);
@@ -164,34 +173,7 @@ ps2mcfs_thread(void *arg)
 	DPRINT(DBG_INFO, "exit thread\n");
 
 	thread_task = NULL;
-	if (thread_sem != NULL)
-		up(thread_sem); /* notify that we've exited */
+	complete(&thread_comp); /* notify that we've exited */
 
 	return (0);
 }
-
-/*
- * module stuff
- */
-#ifdef MODULE
-int
-init_module(void)
-{
-	int res;
-
-	DPRINT(DBG_INFO, "load\n");
-	if ((res = ps2mcfs_init()) < 0) {
-		ps2mcfs_cleanup();
-		return res;
-	}
-
-	return 0;
-}
-
-void
-cleanup_module(void)
-{
-	DPRINT(DBG_INFO, "unload\n");
-	ps2mcfs_cleanup();
-}
-#endif /* MODULE */

@@ -1,36 +1,63 @@
-#ifndef __ASM_MIPS_IO_H
-#define __ASM_MIPS_IO_H
+/*
+ * This file is subject to the terms and conditions of the GNU General Public
+ * License.  See the file "COPYING" in the main directory of this archive
+ * for more details.
+ *
+ * Copyright (C) 1994, 1995 Waldorf GmbH
+ * Copyright (C) 1994 - 2000 Ralf Baechle
+ * Copyright (C) 1999, 2000 Silicon Graphics, Inc.
+ * Copyright (C) 2000 FSMLabs, Inc.
+ */
+#ifndef _ASM_IO_H
+#define _ASM_IO_H
+
+#include <linux/config.h>
+#include <linux/pagemap.h>
+#include <linux/types.h>
+#include <asm/addrspace.h>
+#include <asm/byteorder.h>
+#ifdef CONFIG_TOSHIBA_JMR3927
+#include <asm/jmr3927/jmr3927.h>
+#endif
+#if defined(CONFIG_MIPS_SNSC_MPU210) && defined(CONFIG_ISA)
+#include <asm/it8172/it8172.h>
+#include <asm/it8172/snsc_mpu210.h>
+#endif
 
 /*
  * Slowdown I/O port space accesses for antique hardware.
  */
 #undef CONF_SLOWDOWN_IO
 
-#include <linux/config.h>
-#include <asm/mipsconfig.h>
-#include <asm/addrspace.h>
+/*
+ * Sane hardware offers swapping of I/O space accesses in hardware; less
+ * sane hardware forces software to fiddle with this ...
+ */
+#if defined(CONFIG_SWAP_IO_SPACE) && defined(__MIPSEB__)
+
+#define __ioswab8(x) (x)
+#define __ioswab16(x) swab16(x)
+#define __ioswab32(x) swab32(x)
+
+#else
+
+#define __ioswab8(x) (x)
+#define __ioswab16(x) (x)
+#define __ioswab32(x) (x)
+
+#endif
 
 /*
- * This file contains the definitions for the MIPS counterpart of the
- * x86 in/out instructions. This heap of macros and C results in much
- * better code than the approach of doing it in plain C.  The macros
- * result in code that is to fast for certain hardware.  On the other
- * side the performance of the string functions should be improved for
- * sake of certain devices like EIDE disks that do highspeed polled I/O.
+ * <Bacchus> Historically I wrote this stuff the same way as Linus did
+ * because I was young and clueless.  And now it's so jucky that I
+ * don't want to put my eyes on it again to get rid of it :-) 
  *
- *   Ralf
- *
- * This file contains the definitions for the x86 IO instructions
- * inb/inw/inl/outb/outw/outl and the "string versions" of the same
- * (insb/insw/insl/outsb/outsw/outsl). You can also use "pausing"
- * versions of the single-IO instructions (inb_p/inw_p/..).
- *
- * This file is not meant to be obfuscating: it's just complicated
- * to (a) handle it all in a way that makes gcc able to optimize it
- * as well as possible and (b) trying to avoid writing the same thing
- * over and over again with slight variations and possibly making a
- * mistake somewhere.
+ * I'll do it then, because this code offends both me and my compiler
+ * - particularly the bits of inline asm which end up doing crap like
+ * 'lb $2,$2($5)' -- dwmw2
  */
+
+#define IO_SPACE_LIMIT 0xffff
 
 /*
  * On MIPS I/O ports are memory mapped, so we access them using normal
@@ -40,7 +67,10 @@
  * instruction, so the lower 16 bits must be zero.  Should be true on
  * on any sane architecture; generic code does not use this assumption.
  */
-extern unsigned long mips_io_port_base;
+extern const unsigned long mips_io_port_base;
+
+#define set_io_port_base(base)	\
+	do { * (unsigned long *) &mips_io_port_base = (base); } while (0)
 
 /*
  * Thanks to James van Artsdalen for a better timing-fix than
@@ -69,99 +99,159 @@ extern unsigned long mips_io_port_base;
 #define SLOW_DOWN_IO
 #endif
 
+#ifdef CONFIG_PS2
+#undef SLOW_DOWN_IO
+#define SLOW_DOWN_IO __asm__ __volatile__("sync");
+#endif
+
 /*
  * Change virtual addresses to physical addresses and vv.
  * These are trivial on the 1:1 Linux/MIPS mapping
  */
-extern inline unsigned long virt_to_phys(volatile void * address)
+static inline unsigned long virt_to_phys(volatile void * address)
 {
 	return PHYSADDR(address);
 }
 
-extern inline void * phys_to_virt(unsigned long address)
+static inline void * phys_to_virt(unsigned long address)
 {
 	return (void *)KSEG0ADDR(address);
 }
-
-extern void * ioremap(unsigned long phys_addr, unsigned long size);
-extern void iounmap(void *addr);
 
 /*
  * IO bus memory addresses are also 1:1 with the physical address
  */
-extern inline unsigned long virt_to_bus(volatile void * address)
+static inline unsigned long virt_to_bus(volatile void * address)
 {
 	return PHYSADDR(address);
 }
 
-extern inline void * bus_to_virt(unsigned long address)
+static inline void * bus_to_virt(unsigned long address)
 {
 	return (void *)KSEG0ADDR(address);
 }
 
+#define page_to_bus page_to_phys
+
 /*
- * isa_slot_offset is the address where E(ISA) busaddress 0 is is mapped
+ * isa_slot_offset is the address where E(ISA) busaddress 0 is mapped
  * for the processor.
  */
 extern unsigned long isa_slot_offset;
 
 /*
- * readX/writeX() are used to access memory mapped devices. On some
- * architectures the memory mapped IO stuff needs to be accessed
- * differently. On the x86 architecture, we just read/write the
- * memory location directly.
- *
- * On MIPS, we have the whole physical address space mapped at all
- * times, so "ioremap()" and "iounmap()" do not need to do anything.
- * (This isn't true for all machines but we still handle these cases
- * with wired TLB entries anyway ...)
- *
- * We cheat a bit and always return uncachable areas until we've fixed
- * the drivers to handle caching properly.
+ * Change "struct page" to physical address.
  */
-extern inline void * ioremap(unsigned long offset, unsigned long size)
+#define page_to_phys(page)	((page - mem_map) << PAGE_SHIFT)
+
+extern void * __ioremap(unsigned long offset, unsigned long size, unsigned long flags);
+
+static inline void *ioremap(unsigned long offset, unsigned long size)
 {
-	return (void *) KSEG1ADDR(offset);
+	return __ioremap(offset, size, _CACHE_UNCACHED);
 }
 
-/*
- * This one maps high address device memory and turns off caching for that area.
- * it's useful if some control registers are in such an area and write combining
- * or read caching is not desirable:
- */
-extern inline void * ioremap_nocache (unsigned long offset, unsigned long size)
+static inline void *ioremap_nocache(unsigned long offset, unsigned long size)
 {
-	return (void *) KSEG1ADDR(offset);
+	return __ioremap(offset, size, _CACHE_UNCACHED);
 }
 
-extern inline void iounmap(void *addr)
-{
-}
+extern void iounmap(void *addr);
 
 /*
  * XXX We need system specific versions of these to handle EISA address bits
  * 24-31 on SNI.
  * XXX more SNI hacks.
  */
-#define readb(addr) (*(volatile unsigned char *) (0xa0000000 + (unsigned long)(addr)))
-#define readw(addr) (*(volatile unsigned short *) (0xa0000000 + (unsigned long)(addr)))
-#define readl(addr) (*(volatile unsigned int *) (0xa0000000 + (unsigned long)(addr)))
+#ifdef  JMR3927_INIT_INDIRECT_PCI
+unsigned char tx_ioinb(unsigned char *addr);
+void tx_iooutb(unsigned long data, unsigned char *addr);
+unsigned short tx_ioinw(unsigned short *addr);
+void tx_iooutw(unsigned long data, unsigned short *addr);
+unsigned long tx_ioinl(unsigned int *addr);
+void tx_iooutl(unsigned long data, unsigned int *addr);
+void tx_insbyte(unsigned char *addr,void *buffer,unsigned int count);
+void tx_insword(unsigned short *addr,void *buffer,unsigned int count);
+void tx_inslong(unsigned int *addr,void *buffer,unsigned int count);
+void tx_outsbyte(unsigned char *addr,void *buffer,unsigned int count);
+void tx_outsword(unsigned short *addr,void *buffer,unsigned int count);
+void tx_outslong(unsigned int *addr,void *buffer,unsigned int count);
 
-#define writeb(b,addr) (*(volatile unsigned char *) (0xa0000000 + (unsigned long)(addr)) = (b))
-#define writew(b,addr) (*(volatile unsigned short *) (0xa0000000 + (unsigned long)(addr)) = (b))
-#define writel(b,addr) (*(volatile unsigned int *) (0xa0000000 + (unsigned long)(addr)) = (b))
+unsigned char tx_readb(unsigned char *addr);
+void tx_writeb(unsigned long data, unsigned char *addr);
+unsigned short tx_readw(unsigned short *addr);
+void tx_writew(unsigned long data, unsigned short *addr);
+unsigned long tx_readl(unsigned int *addr);
+void tx_writel(unsigned long data, unsigned int *addr);
 
-#define memset_io(a,b,c)	memset((void *)(0xa0000000 + (unsigned long)a),(b),(c))
-#define memcpy_fromio(a,b,c)	memcpy((a),(void *)(0xa0000000 + (unsigned long)(b)),(c))
-#define memcpy_toio(a,b,c)	memcpy((void *)(0xa0000000 + (unsigned long)(a)),(b),(c))
+#define readb(addr)             (unsigned char)tx_readb((unsigned char *)(addr))
+#define readw(addr)             (unsigned short)tx_readw((unsigned short *)(addr))  
+#define readl(addr)             (unsigned long)tx_readl((unsigned int *)(addr))   
+#define __raw_readb readb
+#define __raw_readw readw
+#define __raw_readl readl
 
-/* END SNI HACKS ... */
+#define writeb(b,addr)          tx_writeb((b),(unsigned char *)(addr))
+#define writew(b,addr)          tx_writew((b),(unsigned short *)(addr))
+#define writel(b,addr)          tx_writel((b),(unsigned int *)(addr))
+#define __raw_writeb writeb
+#define __raw_writew writew
+#define __raw_writel writel
+
+#define std_readb(addr) (*(volatile unsigned char *)(addr))
+#define std_readw(addr) __ioswab16((*(volatile unsigned short *)(addr)))
+#define std_readl(addr) __ioswab32((*(volatile unsigned int *)(addr)))
+#define std_writeb(b,addr) (*(volatile unsigned char *)(addr)) = (b)
+#define std_writew(b,addr) (*(volatile unsigned short *)(addr)) = (__ioswab16(b))
+#define std_writel(b,addr) (*(volatile unsigned int *)(addr)) = (__ioswab32(b))
+
+#else /*  JMR3927_INIT_INDIRECT_PCI */
+
+#define readb(addr) (*(volatile unsigned char *)(addr))
+#define readw(addr) __ioswab16((*(volatile unsigned short *)(addr)))
+#define readl(addr) __ioswab32((*(volatile unsigned int *)(addr)))
+#define __raw_readb readb
+#define __raw_readw readw
+#define __raw_readl readl
+
+#define writeb(b,addr) (*(volatile unsigned char *)(addr)) = (__ioswab8(b))
+#define writew(b,addr) (*(volatile unsigned short *)(addr)) = (__ioswab16(b))
+#define writel(b,addr) (*(volatile unsigned int *)(addr)) = (__ioswab32(b))
+#define __raw_writeb writeb
+#define __raw_writew writew
+#define __raw_writel writel
+#endif /*  JMR3927_INIT_INDIRECT_PCI */
+
+#define memset_io(a,b,c)	memset((void *)(a),(b),(c))
+#define memcpy_fromio(a,b,c)	memcpy((a),(void *)(b),(c))
+#define memcpy_toio(a,b,c)	memcpy((void *)(a),(b),(c))
+
+/*
+ * ISA space is 'always mapped' on currently supported MIPS systems, no need
+ * to explicitly ioremap() it. The fact that the ISA IO space is mapped
+ * to PAGE_OFFSET is pure coincidence - it does not mean ISA values
+ * are physical addresses. The following constant pointer can be
+ * used as the IO-area pointer (it can be iounmapped as well, so the
+ * analogy with PCI is quite large):
+ */
+#define __ISA_IO_base ((char *)(isa_slot_offset))
+
+#define isa_readb(a) readb(__ISA_IO_base + (a))
+#define isa_readw(a) readw(__ISA_IO_base + (a))
+#define isa_readl(a) readl(__ISA_IO_base + (a))
+#define isa_writeb(b,a) writeb(b,__ISA_IO_base + (a))
+#define isa_writew(w,a) writew(w,__ISA_IO_base + (a))
+#define isa_writel(l,a) writel(l,__ISA_IO_base + (a))
+#define isa_memset_io(a,b,c)		memset_io(__ISA_IO_base + (a),(b),(c))
+#define isa_memcpy_fromio(a,b,c)	memcpy_fromio((a),__ISA_IO_base + (b),(c))
+#define isa_memcpy_toio(a,b,c)		memcpy_toio(__ISA_IO_base + (a),(b),(c))
 
 /*
  * We don't have csum_partial_copy_fromio() yet, so we cheat here and
  * just copy it. The net code will then do the checksum later.
  */
-#define eth_io_copy_and_sum(skb,src,len,unused)	memcpy_fromio((skb)->data,(src),(len))
+#define eth_io_copy_and_sum(skb,src,len,unused) memcpy_fromio((skb)->data,(src),(len))
+#define isa_eth_io_copy_and_sum(a,b,c,d) eth_copy_and_sum((a),(b),(c),(d))
 
 static inline int check_signature(unsigned long io_addr,
                                   const unsigned char *signature, int length)
@@ -178,316 +268,344 @@ static inline int check_signature(unsigned long io_addr,
 out:
 	return retval;
 }
-
-/*
- * Talk about misusing macros..
- */
-
-#define __OUT1(s) \
-extern inline void __out##s(unsigned int value, unsigned int port) {
-
-#define __OUT2(m) \
-__asm__ __volatile__ ("s" #m "\t%0,%1(%2)"
-
-#ifndef CONFIG_PS2
-#define __OUT(m,s) \
-__OUT1(s) __OUT2(m) : : "r" (value), "i" (0), "r" (mips_io_port_base+port)); } \
-__OUT1(s##c) __OUT2(m) : : "r" (value), "ir" (port), "r" (mips_io_port_base)); } \
-__OUT1(s##_p) __OUT2(m) : : "r" (value), "i" (0), "r" (mips_io_port_base+port)); \
-	SLOW_DOWN_IO; } \
-__OUT1(s##c_p) __OUT2(m) : : "r" (value), "ir" (port), "r" (mips_io_port_base)); \
-	SLOW_DOWN_IO; }
-#else
-#define _SYNC_	__asm__ __volatile__ (".set push; .set mips2; sync; .set pop")
-#define __OUT(m,s) \
-__OUT1(s) __OUT2(m) : : "r" (value), "i" (0), "r" (port)); _SYNC_;} \
-__OUT1(s##c) __OUT2(m) : : "r" (value), "i" (0), "r" (port)); _SYNC_;} \
-__OUT1(s##_p) __OUT2(m) : : "r" (value), "i" (0), "r" (port)); \
-	SLOW_DOWN_IO; _SYNC_;} \
-__OUT1(s##c_p) __OUT2(m) : : "r" (value), "i" (0), "r" (port)); \
-	SLOW_DOWN_IO; _SYNC_;}
-#endif
-
-#define __IN1(t,s) \
-extern __inline__ t __in##s(unsigned int port) { t _v;
-
-/*
- * Required nops will be inserted by the assembler
- */
-#define __IN2(m) \
-__asm__ __volatile__ ("l" #m "\t%0,%1(%2)"
-
-#ifndef CONFIG_PS2
-#define __IN(t,m,s) \
-__IN1(t,s) __IN2(m) : "=r" (_v) : "i" (0), "r" (mips_io_port_base+port)); return _v; } \
-__IN1(t,s##c) __IN2(m) : "=r" (_v) : "ir" (port), "r" (mips_io_port_base)); return _v; } \
-__IN1(t,s##_p) __IN2(m) : "=r" (_v) : "i" (0), "r" (mips_io_port_base+port)); SLOW_DOWN_IO; return _v; } \
-__IN1(t,s##c_p) __IN2(m) : "=r" (_v) : "ir" (port), "r" (mips_io_port_base)); SLOW_DOWN_IO; return _v; }
-#else
-#define __IN(t,m,s) \
-__IN1(t,s) __IN2(m) : "=r" (_v) : "i" (0), "r" (port)); return _v; } \
-__IN1(t,s##c) __IN2(m) : "=r" (_v) : "i" (0), "r" (port)); return _v; } \
-__IN1(t,s##_p) __IN2(m) : "=r" (_v) : "i" (0), "r" (port)); SLOW_DOWN_IO; return _v; } \
-__IN1(t,s##c_p) __IN2(m) : "=r" (_v) : "i" (0), "r" (port)); SLOW_DOWN_IO; return _v; }
-#endif
-
-#define __INS1(s) \
-extern inline void __ins##s(unsigned int port, void * addr, unsigned long count) {
-
-#ifdef CONFIG_CPU_R5900	/* inhibit short loop */
-#define __INS2(m) \
-if (count) \
-__asm__ __volatile__ ( \
-	".set\tnoreorder\n\t" \
-	".set\tnoat\n" \
-     "1:\n\t" \
-	"l" #m "\t$1,%4(%5)\n\t" \
-	"subu\t%1,1\n\t" \
-	"s" #m "\t$1,(%0)\n\t" \
-	"beq\t$0,%1,2f\n\t" \
-	"addiu\t%0,%6\n\t" \
-	"" \
-	"l" #m "\t$1,%4(%5)\n\t" \
-	"subu\t%1,1\n\t" \
-	"s" #m "\t$1,(%0)\n\t" \
-	"bne\t$0,%1,1b\n\t" \
-	"addiu\t%0,%6\n\t" \
-	"" \
-     "2:\n\t" \
-	".set\tat\n\t" \
-	".set\treorder"
-#else
-#define __INS2(m) \
-if (count) \
-__asm__ __volatile__ ( \
-	".set\tnoreorder\n\t" \
-	".set\tnoat\n" \
-	"1:\tl" #m "\t$1,%4(%5)\n\t" \
-	"subu\t%1,1\n\t" \
-	"s" #m "\t$1,(%0)\n\t" \
-	"bne\t$0,%1,1b\n\t" \
-	"addiu\t%0,%6\n\t" \
-	".set\tat\n\t" \
-	".set\treorder"
-#endif
-
-#ifndef CONFIG_PS2
-#define __INS(m,s,i) \
-__INS1(s) __INS2(m) \
-	: "=r" (addr), "=r" (count) \
-	: "0" (addr), "1" (count), "i" (0), "r" (mips_io_port_base+port), "I" (i) \
-	: "$1");} \
-__INS1(s##c) __INS2(m) \
-	: "=r" (addr), "=r" (count) \
-	: "0" (addr), "1" (count), "ir" (port), "r" (mips_io_port_base), "I" (i) \
-	: "$1");}
-#else
-#define __INS(m,s,i) \
-__INS1(s) __INS2(m) \
-	: "=r" (addr), "=r" (count) \
-	: "0" (addr), "1" (count), "i" (0), "r" (port), "I" (i) \
-	: "$1");} \
-__INS1(s##c) __INS2(m) \
-	: "=r" (addr), "=r" (count) \
-	: "0" (addr), "1" (count), "i" (0), "r" (port), "I" (i) \
-	: "$1");}
-#endif
-
-#define __OUTS1(s) \
-extern inline void __outs##s(unsigned int port, const void * addr, unsigned long count) {
-
-#ifndef CONFIG_PS2
-#define __OUTS2(m) \
-if (count) \
-__asm__ __volatile__ ( \
-        ".set\tnoreorder\n\t" \
-        ".set\tnoat\n" \
-        "1:\tl" #m "\t$1,(%0)\n\t" \
-        "subu\t%1,1\n\t" \
-        "s" #m "\t$1,%4(%5)\n\t" \
-        "bne\t$0,%1,1b\n\t" \
-        "addiu\t%0,%6\n\t" \
-        ".set\tat\n\t" \
-        ".set\treorder"
-
-#define __OUTS(m,s,i) \
-__OUTS1(s) __OUTS2(m) \
-	: "=r" (addr), "=r" (count) \
-	: "0" (addr), "1" (count), "i" (0), "r" (mips_io_port_base+port), "I" (i) \
-	: "$1");} \
-__OUTS1(s##c) __OUTS2(m) \
-	: "=r" (addr), "=r" (count) \
-	: "0" (addr), "1" (count), "ir" (port), "r" (mips_io_port_base), "I" (i) \
-	: "$1");}
-#else
-#define __OUTS2(m) \
-if (count) \
-__asm__ __volatile__ ( \
-        ".set\tnoreorder\n\t" \
-        ".set\tnoat\n" \
-        "1:\tl" #m "\t$1,(%0)\n\t" \
-        "subu\t%1,1\n\t" \
-        "s" #m "\t$1,%4(%5)\n\t" \
-	".set push; .set mips2; sync; .set pop\n\t" \
-        "bne\t$0,%1,1b\n\t" \
-        "addiu\t%0,%6\n\t" \
-        ".set\tat\n\t" \
-        ".set\treorder"
-
-#define __OUTS(m,s,i) \
-__OUTS1(s) __OUTS2(m) \
-	: "=r" (addr), "=r" (count) \
-	: "0" (addr), "1" (count), "i" (0), "r" (port), "I" (i) \
-	: "$1");} \
-__OUTS1(s##c) __OUTS2(m) \
-	: "=r" (addr), "=r" (count) \
-	: "0" (addr), "1" (count), "i" (0), "r" (port), "I" (i) \
-	: "$1");}
-#endif
-
-__IN(unsigned char,b,b)
-__IN(unsigned short,h,w)
-__IN(unsigned int,w,l)
-
-__OUT(b,b)
-__OUT(h,w)
-__OUT(w,l)
-
-__INS(b,b,1)
-__INS(h,w,2)
-__INS(w,l,4)
-
-__OUTS(b,b,1)
-__OUTS(h,w,2)
-__OUTS(w,l,4)
-
-/*
- * Note that due to the way __builtin_constant_p() works, you
- *  - can't use it inside an inline function (it will never be true)
- *  - you don't have to worry about side effects within the __builtin..
- */
-#ifndef CONFIG_PS2
-#define outb(val,port) \
-((__builtin_constant_p((port)) && (port) < 32768) ? \
-	__outbc((val),(port)) : \
-	__outb((val),(port)))
-
-#define inb(port) \
-((__builtin_constant_p((port)) && (port) < 32768) ? \
-	__inbc(port) : \
-	__inb(port))
-
-#define outb_p(val,port) \
-((__builtin_constant_p((port)) && (port) < 32768) ? \
-	__outbc_p((val),(port)) : \
-	__outb_p((val),(port)))
-
-#define inb_p(port) \
-((__builtin_constant_p((port)) && (port) < 32768) ? \
-	__inbc_p(port) : \
-	__inb_p(port))
-
-#define outw(val,port) \
-((__builtin_constant_p((port)) && (port) < 32768) ? \
-	__outwc((val),(port)) : \
-	__outw((val),(port)))
-
-#define inw(port) \
-((__builtin_constant_p((port)) && (port) < 32768) ? \
-	__inwc(port) : \
-	__inw(port))
-
-#define outw_p(val,port) \
-((__builtin_constant_p((port)) && (port) < 32768) ? \
-	__outwc_p((val),(port)) : \
-	__outw_p((val),(port)))
-
-#define inw_p(port) \
-((__builtin_constant_p((port)) && (port) < 32768) ? \
-	__inwc_p(port) : \
-	__inw_p(port))
-
-#define outl(val,port) \
-((__builtin_constant_p((port)) && (port) < 32768) ? \
-	__outlc((val),(port)) : \
-	__outl((val),(port)))
-
-#define inl(port) \
-((__builtin_constant_p((port)) && (port) < 32768) ? \
-	__inlc(port) : \
-	__inl(port))
-
-#define outl_p(val,port) \
-((__builtin_constant_p((port)) && (port) < 32768) ? \
-	__outlc_p((val),(port)) : \
-	__outl_p((val),(port)))
-
-#define inl_p(port) \
-((__builtin_constant_p((port)) && (port) < 32768) ? \
-	__inlc_p(port) : \
-	__inl_p(port))
+#define isa_check_signature(io, s, l) check_signature(i,s,l)
 
 
-#define outsb(port,addr,count) \
-((__builtin_constant_p((port)) && (port) < 32768) ? \
-	__outsbc((port),(addr),(count)) : \
-	__outsb ((port),(addr),(count)))
+#ifdef JMR3927_INIT_INDIRECT_PCI
 
-#define insb(port,addr,count) \
-((__builtin_constant_p((port)) && (port) < 32768) ? \
-	__insbc((port),(addr),(count)) : \
-	__insb((port),(addr),(count)))
+#define outb(val,port) 	tx_iooutb((val),(unsigned char *)(port))
+#define inb(port) 	(unsigned char)tx_ioinb((unsigned char *)(port))
+#define outb_p(val,port) tx_iooutb((val),(unsigned char *)(port))
+#define inb_p(port) 	(unsigned char)tx_ioinb((unsigned char *)(port))
+#define outw(val,port) 	tx_iooutw((val),(unsigned short *)(port))
+#define inw(port)       (unsigned short)tx_ioinw((unsigned short *)(port))
+#define outw_p(val,port) tx_iooutw((val),(unsigned short *)(port))
+#define inw_p(port) 	(unsigned short)tx_ioinw((unsigned short *)(port))
+#define outl(val,port) 	tx_iooutl((val),(unsigned int *)(port))
+#define inl(port)       (unsigned long)tx_ioinl((unsigned int *)(port))
+#define outl_p(val,port)  tx_iooutl((val),(unsigned int *)(port))
+#define inl_p(port) 	(unsigned long)tx_ioinl((unsigned int *)(port))
+#define outsb(port,addr,count) tx_outsbyte((unsigned char *)(port),addr,count)
+#define insb(port,addr,count)  tx_insbyte((unsigned char *)(port),addr,count)
+#define outsw(port,addr,count) tx_outsword((unsigned short *)(port),addr,count)
+#define insw(port,addr,count)  tx_insword((unsigned short *)(port),addr,count)
+#define outsl(port,addr,count) tx_outslong((unsigned short *)(port),addr,count)
+#define insl(port,addr,count)  tx_inslong((unsigned short *)(port),addr,count)
 
-#define outsw(port,addr,count) \
-((__builtin_constant_p((port)) && (port) < 32768) ? \
-	__outswc((port),(addr),(count)) : \
-	__outsw ((port),(addr),(count)))
+#define std_outb(val,port)							\
+do {									\
+	*(volatile u8 *)(mips_io_port_base + (port)) = __ioswab8(val);	\
+} while(0)
 
-#define insw(port,addr,count) \
-((__builtin_constant_p((port)) && (port) < 32768) ? \
-	__inswc((port),(addr),(count)) : \
-	__insw((port),(addr),(count)))
+#define std_outw(val,port)							\
+do {									\
+	*(volatile u16 *)(mips_io_port_base + (port)) = __ioswab16(val);	\
+} while(0)
 
-#define outsl(port,addr,count) \
-((__builtin_constant_p((port)) && (port) < 32768) ? \
-	__outslc((port),(addr),(count)) : \
-	__outsl ((port),(addr),(count)))
+#define std_outl(val,port)							\
+do {									\
+	*(volatile u32 *)(mips_io_port_base + (port)) = __ioswab32(val);\
+} while(0)
 
-#define insl(port,addr,count) \
-((__builtin_constant_p((port)) && (port) < 32768) ? \
-	__inslc((port),(addr),(count)) : \
-	__insl((port),(addr),(count)))
+#define std_outb_p(val,port)						\
+do {									\
+	*(volatile u8 *)(mips_io_port_base + (port)) = __ioswab8(val);	\
+	SLOW_DOWN_IO;							\
+} while(0)
 
-#else
+#define std_outw_p(val,port)						\
+do {									\
+	*(volatile u16 *)(mips_io_port_base + (port)) = __ioswab16(val);\
+	SLOW_DOWN_IO;							\
+} while(0)
 
-#define outb(val,port)		__outb((val),(port))
-#define inb(port)		__inb(port)
-#define outb_p(val,port)	__outb_p((val),(port))
-#define inb_p(port)		__inb_p(port)
-#define outw(val,port)		__outw((val),(port))
-#define inw(port)		__inw(port)
-#define outw_p(val,port)	__outw_p((val),(port))
-#define inw_p(port)		__inw_p(port)
-#define outl(val,port)		__outl((val),(port))
-#define inl(port)		__inl(port)
-#define outl_p(val,port)	__outl_p((val),(port))
-#define inl_p(port)		__inl_p(port)
+#define std_outl_p(val,port)						\
+do {									\
+	*(volatile u32 *)(mips_io_port_base + (port)) = __ioswab32(val);\
+	SLOW_DOWN_IO;							\
+} while(0)
 
-#define outsb(port,addr,count)	__outsb ((port),(addr),(count))
-#define insb(port,addr,count)	__insb((port),(addr),(count))
-#define outsw(port,addr,count)	__outsw ((port),(addr),(count))
-#define insw(port,addr,count)	__insw((port),(addr),(count))
-#define outsl(port,addr,count)	__outsl ((port),(addr),(count))
-#define insl(port,addr,count)	__insl((port),(addr),(count))
+#define std_inb(port) (__ioswab8(*(volatile u8 *)(mips_io_port_base + (port))))
+#define std_inw(port) (__ioswab16(*(volatile u16 *)(mips_io_port_base + (port))))
+#define std_inl(port) (__ioswab32(*(volatile u32 *)(mips_io_port_base + (port))))
 
-#endif
+#define std_inb_p(port)							\
+({									\
+	u8 __val;							\
+									\
+	__val = *(volatile u8 *)(mips_io_port_base + (port));		\
+	SLOW_DOWN_IO;							\
+	__ioswab8(__val);						\
+})
+
+#define std_inw_p(port)							\
+({									\
+	u16 __val;							\
+									\
+	__val = *(volatile u16 *)(mips_io_port_base + (port));		\
+	SLOW_DOWN_IO;							\
+	__ioswab16(__val);						\
+})
+
+#define std_inl_p(port)							\
+({									\
+	u32 __val;							\
+									\
+	__val = *(volatile u32 *)(mips_io_port_base + (port));		\
+	SLOW_DOWN_IO;							\
+	__ioswab32(__val);						\
+})
+
+#else /* JMR3927_INIT_INDIRECT_PCI */
+
+#if defined(CONFIG_MIPS_SNSC_MPU210) && defined(CONFIG_ISA)
+/* For 16-bit PC Card support */
+
+#define outb(val,port)							\
+do {									\
+	unsigned long __p = (port);					\
+									\
+	if (__p <= 0xffff)						\
+		__p += KSEG1ADDR(IT8172_PCI_IO_BASE + MPU210_ISA_OFS);	\
+	else								\
+		__p += mips_io_port_base;				\
+	*(volatile u8 *)__p = __ioswab8(val);				\
+} while(0)
+
+#define outw(val,port)							\
+do {									\
+	unsigned long __p = (port);					\
+									\
+	if (__p <= 0xffff)						\
+		__p += KSEG1ADDR(IT8172_PCI_IO_BASE + MPU210_ISA_OFS);	\
+	else								\
+		__p += mips_io_port_base;				\
+	*(volatile u16 *)__p = __ioswab16(val);				\
+} while(0)
+
+#define outl(val,port)							\
+do {									\
+	unsigned long __p = (port);					\
+									\
+	if (__p <= 0xffff)						\
+		__p += KSEG1ADDR(IT8172_PCI_IO_BASE + MPU210_ISA_OFS);	\
+	else								\
+		__p += mips_io_port_base;				\
+	*(volatile u32 *)__p = __ioswab32(val);				\
+} while(0)
+
+#define outb_p(val,port)						\
+do {									\
+	unsigned long __p = (port);					\
+									\
+	if (__p <= 0xffff)						\
+		__p += KSEG1ADDR(IT8172_PCI_IO_BASE + MPU210_ISA_OFS);	\
+	else								\
+		__p += mips_io_port_base;				\
+	*(volatile u8 *)__p = __ioswab8(val);				\
+	SLOW_DOWN_IO;							\
+} while(0)
+
+#define outw_p(val,port)						\
+do {									\
+	unsigned long __p = (port);					\
+									\
+	if (__p <= 0xffff)						\
+		__p += KSEG1ADDR(IT8172_PCI_IO_BASE + MPU210_ISA_OFS);	\
+	else								\
+		__p += mips_io_port_base;				\
+	*(volatile u16 *)__p = __ioswab16(val);				\
+	SLOW_DOWN_IO;							\
+} while(0)
+
+#define outl_p(val,port)						\
+do {									\
+	unsigned long __p = (port);					\
+									\
+	if (__p <= 0xffff)						\
+		__p += KSEG1ADDR(IT8172_PCI_IO_BASE + MPU210_ISA_OFS);	\
+	else								\
+		__p += mips_io_port_base;				\
+	*(volatile u32 *)__p = __ioswab32(val);				\
+	SLOW_DOWN_IO;							\
+} while(0)
+
+static inline u8 inb(unsigned long port) {
+	return(__ioswab8(*(volatile u8 *)((port <= 0xffff) ?
+		(port + KSEG1ADDR(IT8172_PCI_IO_BASE + MPU210_ISA_OFS)) :
+		(port + mips_io_port_base))));
+}
+
+static inline u16 inw(unsigned long port) {
+	return(__ioswab16(*(volatile u16 *)((port <= 0xffff) ?
+		(port + KSEG1ADDR(IT8172_PCI_IO_BASE + MPU210_ISA_OFS)) :
+		(port + mips_io_port_base))));
+}
+
+static inline u32 inl(unsigned long port) {
+	return(__ioswab32(*(volatile u32 *)((port <= 0xffff) ?
+		(port + KSEG1ADDR(IT8172_PCI_IO_BASE + MPU210_ISA_OFS)) :
+		(port + mips_io_port_base))));
+}
+
+static inline u8 inb_p(unsigned long port) {
+	u8	__val;
+
+	__val = __ioswab8(*(volatile u8 *)((port <= 0xffff) ?
+		(port + KSEG1ADDR(IT8172_PCI_IO_BASE + MPU210_ISA_OFS)) :
+		(port + mips_io_port_base)));
+	SLOW_DOWN_IO;
+	return(__val);
+}
+
+static inline u16 inw_p(unsigned long port) {
+	u16	__val;
+
+	__val = __ioswab16(*(volatile u16 *)((port <= 0xffff) ?
+		(port + KSEG1ADDR(IT8172_PCI_IO_BASE + MPU210_ISA_OFS)) :
+		(port + mips_io_port_base)));
+	SLOW_DOWN_IO;
+	return(__val);
+}
+
+static inline u32 inl_p(unsigned long port) {
+	u32	__val;
+
+	__val = __ioswab32(*(volatile u32 *)((port <= 0xffff) ?
+		(port + KSEG1ADDR(IT8172_PCI_IO_BASE + MPU210_ISA_OFS)) :
+		(port + mips_io_port_base)));
+	SLOW_DOWN_IO;
+	return(__val);
+}
+
+#else	/* defined(CONFIG_MIPS_SNSC_MPU210) && defined(CONFIG_ISA) */
+
+#define outb(val,port)							\
+do {									\
+	*(volatile u8 *)(mips_io_port_base + (port)) = __ioswab8(val);	\
+} while(0)
+
+#define outw(val,port)							\
+do {									\
+	*(volatile u16 *)(mips_io_port_base + (port)) = __ioswab16(val);	\
+} while(0)
+
+#define outl(val,port)							\
+do {									\
+	*(volatile u32 *)(mips_io_port_base + (port)) = __ioswab32(val);\
+} while(0)
+
+#define outb_p(val,port)						\
+do {									\
+	*(volatile u8 *)(mips_io_port_base + (port)) = __ioswab8(val);	\
+	SLOW_DOWN_IO;							\
+} while(0)
+
+#define outw_p(val,port)						\
+do {									\
+	*(volatile u16 *)(mips_io_port_base + (port)) = __ioswab16(val);\
+	SLOW_DOWN_IO;							\
+} while(0)
+
+#define outl_p(val,port)						\
+do {									\
+	*(volatile u32 *)(mips_io_port_base + (port)) = __ioswab32(val);\
+	SLOW_DOWN_IO;							\
+} while(0)
+
+#define inb(port) (__ioswab8(*(volatile u8 *)(mips_io_port_base + (port))))
+#define inw(port) (__ioswab16(*(volatile u16 *)(mips_io_port_base + (port))))
+#define inl(port) (__ioswab32(*(volatile u32 *)(mips_io_port_base + (port))))
+
+#define inb_p(port)							\
+({									\
+	u8 __val;							\
+									\
+	__val = *(volatile u8 *)(mips_io_port_base + (port));		\
+	SLOW_DOWN_IO;							\
+	__ioswab8(__val);						\
+})
+
+#define inw_p(port)							\
+({									\
+	u16 __val;							\
+									\
+	__val = *(volatile u16 *)(mips_io_port_base + (port));		\
+	SLOW_DOWN_IO;							\
+	__ioswab16(__val);						\
+})
+
+#define inl_p(port)							\
+({									\
+	u32 __val;							\
+									\
+	__val = *(volatile u32 *)(mips_io_port_base + (port));		\
+	SLOW_DOWN_IO;							\
+	__ioswab32(__val);						\
+})
+
+#endif	/* defined(CONFIG_MIPS_SNSC_MPU210) && defined(CONFIG_ISA) */
+
+static inline void outsb(unsigned long port, void *addr, unsigned int count)
+{
+	while (count--) {
+		outb(*(u8 *)addr, port);
+		addr++;
+	}
+}
+
+static inline void insb(unsigned long port, void *addr, unsigned int count)
+{
+	while (count--) {
+		*(u8 *)addr = inb(port);
+		addr++;
+	}
+}
+
+static inline void outsw(unsigned long port, void *addr, unsigned int count)
+{
+	while (count--) {
+		outw(*(u16 *)addr, port);
+		addr += 2;
+	}
+}
+
+static inline void insw(unsigned long port, void *addr, unsigned int count)
+{
+	while (count--) {
+		*(u16 *)addr = inw(port);
+		addr += 2;
+	}
+}
+
+static inline void outsl(unsigned long port, void *addr, unsigned int count)
+{
+	while (count--) {
+		outl(*(u32 *)addr, port);
+		addr += 4;
+	}
+}
+
+static inline void insl(unsigned long port, void *addr, unsigned int count)
+{
+	while (count--) {
+		*(u32 *)addr = inl(port);
+		addr += 4;
+	}
+}
+
+#endif /* JMR3927_INIT_INDIRECT_PCI */
 
 /*
  * The caches on some architectures aren't dma-coherent and have need to
- * handle this in software.  There are two types of operations that
+ * handle this in software.  There are three types of operations that
  * can be applied to dma buffers.
  *
  *  - dma_cache_wback_inv(start, size) makes caches and coherent by
+ *    writing the content of the caches back to memory, if necessary.
+ *    The function also invalidates the affected part of the caches as
+ *    necessary before DMA transfers from outside to memory.
+ *  - dma_cache_wback(start, size) makes caches and coherent by
  *    writing the content of the caches back to memory, if necessary.
  *    The function also invalidates the affected part of the caches as
  *    necessary before DMA transfers from outside to memory.
@@ -496,7 +614,22 @@ __OUTS(w,l,4)
  *    be discarded.  This operation is necessary before dma operations
  *    to the memory.
  */
-extern void (*dma_cache_wback_inv)(unsigned long start, unsigned long size);
-extern void (*dma_cache_inv)(unsigned long start, unsigned long size);
+#ifdef CONFIG_NONCOHERENT_IO
 
-#endif /* __ASM_MIPS_IO_H */
+extern void (*_dma_cache_wback_inv)(unsigned long start, unsigned long size);
+extern void (*_dma_cache_wback)(unsigned long start, unsigned long size);
+extern void (*_dma_cache_inv)(unsigned long start, unsigned long size);
+
+#define dma_cache_wback_inv(start,size)	_dma_cache_wback_inv(start,size)
+#define dma_cache_wback(start,size)	_dma_cache_wback(start,size)
+#define dma_cache_inv(start,size)	_dma_cache_inv(start,size)
+
+#else /* Sane hardware */
+
+#define dma_cache_wback_inv(start,size)	do { (start); (size); } while (0)
+#define dma_cache_wback(start,size)	do { (start); (size); } while (0)
+#define dma_cache_inv(start,size)	do { (start); (size); } while (0)
+
+#endif /* CONFIG_NONCOHERENT_IO */
+
+#endif /* _ASM_IO_H */

@@ -38,6 +38,10 @@ enum {
 
   IPPROTO_PIM    = 103,		/* Protocol Independent Multicast	*/
 
+  IPPROTO_ESP = 50,            /* Encapsulation Security Payload protocol */
+  IPPROTO_AH = 51,             /* Authentication Header protocol       */
+  IPPROTO_COMP   = 108,                /* Compression Header protocol */
+
   IPPROTO_RAW	 = 255,		/* Raw IP packets			*/
   IPPROTO_MAX
 };
@@ -62,6 +66,7 @@ struct in_addr {
 #define IP_RECVTTL	12
 #define	IP_RECVTOS	13
 #define IP_MTU		14
+#define IP_FREEBIND	15
 
 /* BSD compatibility */
 #define IP_RECVRETOPTS	IP_RETOPTS
@@ -80,7 +85,6 @@ struct in_addr {
 /* These need to appear somewhere around here */
 #define IP_DEFAULT_MULTICAST_TTL        1
 #define IP_DEFAULT_MULTICAST_LOOP       1
-#define IP_MAX_MEMBERSHIPS              20
 
 /* Request struct for multicast socket ops */
 
@@ -175,11 +179,11 @@ struct sockaddr_in {
 
 #ifdef __KERNEL__
 /* Some random defines to make it easier in the kernel.. */
-#define LOOPBACK(x)	(((x) & htonl(0xff000000)) == htonl(0x7f000000))
-#define MULTICAST(x)	(((x) & htonl(0xf0000000)) == htonl(0xe0000000))
-#define BADCLASS(x)	(((x) & htonl(0xf0000000)) == htonl(0xf0000000))
-#define ZERONET(x)	(((x) & htonl(0xff000000)) == htonl(0x00000000))
-#define LOCAL_MCAST(x)	(((x) & htonl(0xFFFFFF00)) == htonl(0xE0000000))
+#define LOOPBACK(x)	(((x) & __constant_htonl(0xff000000)) == __constant_htonl(0x7f000000))
+#define MULTICAST(x)	(((x) & __constant_htonl(0xf0000000)) == __constant_htonl(0xe0000000))
+#define BADCLASS(x)	(((x) & __constant_htonl(0xf0000000)) == __constant_htonl(0xf0000000))
+#define ZERONET(x)	(((x) & __constant_htonl(0xff000000)) == __constant_htonl(0x00000000))
+#define LOCAL_MCAST(x)	(((x) & __constant_htonl(0xFFFFFF00)) == __constant_htonl(0xE0000000))
 
 #endif
 

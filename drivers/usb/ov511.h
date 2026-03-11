@@ -6,7 +6,7 @@
 #include <linux/videodev.h>
 #include <linux/smp_lock.h>
 
-#undef OV511_DEBUG	/* Turn on debug messages */
+#define OV511_DEBUG	/* Turn on debug messages */
 
 #ifdef OV511_DEBUG
 #  define PDEBUG(level, fmt, args...) \

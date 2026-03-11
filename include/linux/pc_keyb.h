@@ -33,9 +33,15 @@ extern unsigned char aux_device_present;
  *	Keyboard Controller Registers on normal PCs.
  */
 
+#if defined(CONFIG_MIPS_ITE8172) || defined(CONFIG_MIPS_SNSC_MPU210)
+#define KBD_STATUS_REG		(0x14000000 + 0x64) /* Status register (R) */
+#define KBD_CNTL_REG		(0x14000000 + 0x64) /* Controller command register (W) */
+#define KBD_DATA_REG		(0x14000000 + 0x60) /* Keyboard data register (R/W) */
+#else
 #define KBD_STATUS_REG		0x64	/* Status register (R) */
 #define KBD_CNTL_REG		0x64	/* Controller command register (W) */
 #define KBD_DATA_REG		0x60	/* Keyboard data register (R/W) */
+#endif
 
 /*
  *	Keyboard Controller Commands
@@ -114,13 +120,17 @@ extern unsigned char aux_device_present;
 #define AUX_ENABLE_DEV		0xF4	/* Enable aux device */
 #define AUX_DISABLE_DEV		0xF5	/* Disable aux device */
 #define AUX_RESET		0xFF	/* Reset aux device */
+#define AUX_ACK			0xFA	/* Command byte ACK. */
 
-#define AUX_BUF_SIZE		2048
+#define AUX_BUF_SIZE		2048	/* This might be better divisible by
+					   three to make overruns stay in sync
+					   but then the read function would need
+					   a lock etc - ick */
 
 struct aux_queue {
 	unsigned long head;
 	unsigned long tail;
-	struct wait_queue *proc_list;
+	wait_queue_head_t proc_list;
 	struct fasync_struct *fasync;
 	unsigned char buf[AUX_BUF_SIZE];
 };

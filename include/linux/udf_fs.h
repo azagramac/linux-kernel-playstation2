@@ -16,7 +16,7 @@
  * CONTACTS
  *	E-mail regarding any portion of the Linux UDF file system should be
  *	directed to the development team mailing list (run by majordomo):
- *		linux_udf@hootie.lvld.hp.com
+ *		linux_udf@hpesjro.fc.hp.com
  *
  * COPYRIGHT
  *	This file is distributed under the terms of the GNU General Public
@@ -34,31 +34,36 @@
 #if !defined(_LINUX_UDF_FS_H)
 #define _LINUX_UDF_FS_H
 
-
 #define UDF_PREALLOCATE
-#define UDF_DEFAULT_PREALLOC_BLOCKS		8
+#define UDF_DEFAULT_PREALLOC_BLOCKS	8
 
-#define UDFFS_DATE		"2000/05/10"
-#define UDFFS_VERSION	"0.9.2.1"
+#define UDFFS_DATE			"2001/10/10"
+#define UDFFS_VERSION			"0.9.5"
+
+#if !defined(UDFFS_RW)
+
+#if defined(CONFIG_UDF_RW)
+#define UDFFS_RW			1
+#else /* !defined(CONFIG_UDF_RW) */
+#define UDFFS_RW			0
+#endif /* defined(CONFIG_UDF_RW) */
+
+#endif /* !defined(UDFFS_RW) */
 
 #define UDFFS_DEBUG
 
 #ifdef UDFFS_DEBUG
 #define udf_debug(f, a...) \
 	{ \
-		printk (KERN_DEBUG "UDF-fs DEBUG (%s, %d): %s: ", \
+		printk (KERN_DEBUG "UDF-fs DEBUG %s:%d:%s: ", \
 			__FILE__, __LINE__, __FUNCTION__); \
-		printk (## f, ## a); \
+		printk (f, ##a); \
 	}
 #else
 #define udf_debug(f, a...) /**/
 #endif
 
 #define udf_info(f, a...) \
-		printk (KERN_INFO "UDF-fs INFO " ## f, ## a);
-
-#ifdef __KERNEL__
-extern int init_udf_fs(void);
-#endif /* __KERNEL__ */
+		printk (KERN_INFO "UDF-fs INFO " f, ##a);
 
 #endif /* !defined(_LINUX_UDF_FS_H) */

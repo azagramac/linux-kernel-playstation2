@@ -1,11 +1,10 @@
-/* $Id: strlen_user.S,v 1.2 1998/05/04 09:12:54 ralf Exp $
- *
+/*
  * This file is subject to the terms and conditions of the GNU General Public
  * License.  See the file "COPYING" in the main directory of this archive
  * for more details.
  *
  * Copyright (c) 1996, 1998, 1999 by Ralf Baechle
- * Copyright (c) 1999 by Silicon Graphics, Inc.
+ * Copyright (c) 1999 Silicon Graphics, Inc.
  */
 #include <asm/asm.h>
 #include <asm/offset.h>
@@ -46,7 +45,7 @@ EXPORT(__strlen_user_nocheck_asm)
 
 	EX2(lb, t0, (v0), fault)
 	.set noreorder
-	bnez		t0, 1b
+	bnez	t0, 1b
 	addiu	v0, 1
 	.set reorder
 2:
@@ -57,7 +56,7 @@ EXPORT(__strlen_user_nocheck_asm)
 #endif
 	subu	v0, a0
 	jr	ra
-	END(__strlen_user_nocheck_asm)
+	END(__strlen_user_asm)
 
 	.section __ex_table,"a"
 	PTR	1b, fault

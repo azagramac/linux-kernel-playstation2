@@ -9,58 +9,27 @@
 # parent makefile.
 #
 
-L_TARGET := acorn-block.a
-L_OBJS   :=
-M_OBJS   :=
-MOD_LIST_NAME := ACORN_BLOCK_MODULES
+USE_STANDARD_AS_RULE := true
 
-ifeq ($(CONFIG_ARCH_ARC),y)
-  ifeq ($(CONFIG_BLK_DEV_FD),y)
-    L_OBJS += fd1772.o fd1772dma.o
-  else
-    ifeq ($(CONFIG_BLK_DEV_FD),m)
-      M_OBJS += fd1772_mod.o
-    endif
-  endif
-endif
+O_TARGET	:= acorn-block.o
 
-ifeq ($(CONFIG_BLK_DEV_IDE_ICSIDE),y)
-  L_OBJS += ide-ics.o
-else
-  ifeq ($(CONFIG_BLK_DEV_IDE_ICSIDE),m)
-    M_OBJS += ide-ics.o
-  endif
-endif
+obj-y		:=
+obj-m		:=
+obj-n		:=
+obj-		:=
 
-ifeq ($(CONFIG_BLK_DEV_IDE_RAPIDE),y)
-  L_OBJS += ide-rapide.o
-else
-  ifeq ($(CONFIG_BLK_DEV_IDE_RAPIDE),m)
-    M_OBJS += ide-rapide.o
-  endif
-endif
+export-objs	:=
+list-multi	:= fd1772_mod.o mfmhd_mod.o
+fd1772_mod-objs	:= fd1772.o fd1772dma.o
+mfmhd_mod-objs	:= mfmhd.o mfm.o
 
-ifeq ($(CONFIG_BLK_DEV_MFM),y)
-  L_OBJS += mfmhd.o mfm.o
-else
-  ifeq ($(CONFIG_BLK_DEV_MFM),m)
-    M_OBJS += mfmhd_mod.o
-  endif
-endif
+obj-$(CONFIG_BLK_DEV_FD1772)	+= fd1772_mod.o
+obj-$(CONFIG_BLK_DEV_MFM)	+= mfmhd_mod.o
 
 include $(TOPDIR)/Rules.make
 
-fd1772_mod.o: $(FLOPPY)
-	$(LD) $(LD_RFLAG) -r -o $@ $(FLOPPY)
+fd1772_mod.o: $(fd1772_mod-objs)
+	$(LD) -r -o $@ $(fd1772_mod-objs)
 
-mfmhd_mod.o: mfmhd.o mfm.o
-	$(LD) $(LD_RFLAG) -r -o $@ mfmhd.o mfm.o
-
-%.o: %.S
-ifndef $(CONFIG_BINUTILS_NEW)
-	$(CC) $(CFLAGS) -D__ASSEMBLY__ -E $< | tr ';$$' '\n#' > ..tmp.s
-	$(CC) $(CFLAGS) -c -o $@ ..tmp.s
-	$(RM) ..tmp.s
-else
-	$(CC) $(CFLAGS) -D__ASSEMBLY__ -c -o $@ $<
-endif
+mfmhd_mod.o: $(mfmhd_mod-objs)
+	$(LD) -r -o $@ $(mfmhd_mod-objs)

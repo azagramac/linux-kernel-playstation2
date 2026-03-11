@@ -1,6 +1,11 @@
 /*
  * /dev/nvram driver for Power Macintosh.
  */
+
+#define NVRAM_VERSION "1.0"
+
+#include <linux/module.h>
+
 #include <linux/types.h>
 #include <linux/errno.h>
 #include <linux/fs.h>
@@ -9,13 +14,11 @@
 #include <linux/nvram.h>
 #include <linux/init.h>
 #include <asm/uaccess.h>
-#include <asm/init.h>
+#include <asm/nvram.h>
 
 #define NVRAM_SIZE	8192
 
-__openfirmware
-
-static long long nvram_llseek(struct file *file, loff_t offset, int origin)
+static loff_t nvram_llseek(struct file *file, loff_t offset, int origin)
 {
 	switch (origin) {
 	case 1:
@@ -68,23 +71,36 @@ static ssize_t write_nvram(struct file *file, const char *buf,
 	return p - buf;
 }
 
-static int nvram_open(struct inode *inode, struct file *file)
+static int nvram_ioctl(struct inode *inode, struct file *file,
+	unsigned int cmd, unsigned long arg)
 {
+	switch(cmd) {
+		case PMAC_NVRAM_GET_OFFSET:
+		{
+			int part, offset;
+			if (copy_from_user(&part,(void*)arg,sizeof(part))!=0)
+				return -EFAULT;
+			if (part < pmac_nvram_OF || part > pmac_nvram_NR)
+				return -EINVAL;
+			offset = pmac_get_partition(part);
+			if (copy_to_user((void*)arg,&offset,sizeof(offset))!=0)
+				return -EFAULT;
+			break;
+		}
+
+		default:
+			return -EINVAL;
+	}
+
 	return 0;
 }
 
 struct file_operations nvram_fops = {
-	nvram_llseek,
-	read_nvram,
-	write_nvram,
-	NULL,		/* nvram_readdir */
-	NULL,		/* nvram_select */
-	NULL,		/* nvram_ioctl */
-	NULL,		/* nvram_mmap */
-	nvram_open,
-	NULL,		/* flush */
-	NULL,		/* no special release code */
-	NULL		/* fsync */
+	owner:		THIS_MODULE,
+	llseek:		nvram_llseek,
+	read:		read_nvram,
+	write:		write_nvram,
+	ioctl:		nvram_ioctl,
 };
 
 static struct miscdevice nvram_dev = {
@@ -93,8 +109,19 @@ static struct miscdevice nvram_dev = {
 	&nvram_fops
 };
 
-__initfunc(int nvram_init(void))
+int __init nvram_init(void)
 {
+	printk(KERN_INFO "Macintosh non-volatile memory driver v%s\n",
+		NVRAM_VERSION);
 	misc_register(&nvram_dev);
 	return 0;
 }
+
+void __exit nvram_cleanup(void)
+{
+        misc_deregister( &nvram_dev );
+}
+
+module_init(nvram_init);
+module_exit(nvram_cleanup);
+MODULE_LICENSE("GPL");

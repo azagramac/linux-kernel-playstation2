@@ -1,20 +1,26 @@
-/* $Id: mc146818rtc.h,v 1.2 1998/06/30 00:23:10 ralf Exp $
- *
+/*
  * This file is subject to the terms and conditions of the GNU General Public
  * License.  See the file "COPYING" in the main directory of this archive
  * for more details.
  *
  * Machine dependent access functions for RTC registers.
  *
- * Copyright (C) 1996, 1997, 1998 Ralf Baechle
+ * Copyright (C) 1996, 1997, 1998, 2000 Ralf Baechle
  */
-#ifndef __ASM_MIPS_MC146818RTC_H
-#define __ASM_MIPS_MC146818RTC_H
+#ifndef _ASM_MC146818RTC_H
+#define _ASM_MC146818RTC_H
 
+#include <linux/config.h>
 #include <asm/io.h>
 
 #ifndef RTC_PORT
+#if defined(CONFIG_MIPS_ITE8172) || defined(CONFIG_MIPS_IVR) || defined(CONFIG_MIPS_SNSC_MPU210)
+#define RTC_PORT(x)	(0x14014800 + (x))
+#elif defined(CONFIG_MIPS_PB1500)
+#define RTC_PORT(x)	(0xAC000000 + (x))
+#else
 #define RTC_PORT(x)	(0x70 + (x))
+#endif
 #endif
 
 /*
@@ -43,4 +49,17 @@ struct rtc_ops {
 
 extern struct rtc_ops *rtc_ops;
 
-#endif /* __ASM_MIPS_MC146818RTC_H */
+#ifdef CONFIG_DECSTATION
+#define RTC_IRQ 0
+#elif defined(CONFIG_MIPS_ITE8172) || defined(CONFIG_MIPS_IVR) || defined(CONFIG_MIPS_SNSC_MPU210)
+#include <asm/it8172/it8172_int.h>
+#define RTC_IRQ	IT8172_RTC_IRQ
+#elif defined(CONFIG_MIPS_PB1500)
+#undef RTC_IRQ
+#else
+#define RTC_IRQ	8
+#endif
+
+#define RTC_DEC_YEAR	0x3f	/* Where we store the real year on DECs.  */
+
+#endif /* _ASM_MC146818RTC_H */

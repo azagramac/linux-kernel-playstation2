@@ -14,8 +14,6 @@
  *	LAPB 002	Jonathan Naylor	New timer architecture.
  */
 
-#include <linux/config.h>
-#if defined(CONFIG_LAPB) || defined(CONFIG_LAPB_MODULE)
 #include <linux/errno.h>
 #include <linux/types.h>
 #include <linux/socket.h>
@@ -73,7 +71,7 @@ void lapb_stop_t2timer(lapb_cb *lapb)
 
 int lapb_t1timer_running(lapb_cb *lapb)
 {
-	return (lapb->t1timer.prev != NULL || lapb->t1timer.next != NULL);
+	return timer_pending(&lapb->t1timer);
 }
 
 static void lapb_t2timer_expiry(unsigned long param)
@@ -189,5 +187,3 @@ static void lapb_t1timer_expiry(unsigned long param)
 
 	lapb_start_t1timer(lapb);
 }
-
-#endif

@@ -3,7 +3,7 @@
  *
  * A low level driver for Yamaha YM3812 and OPL-3 -chips
  *
-*
+ *
  * Copyright (C) by Hannu Savolainen 1993-1997
  *
  * OSS/Free for Linux is distributed under the GNU GENERAL PUBLIC LICENSE (GPL)
@@ -12,15 +12,18 @@
  *
  *
  * Changes
- *	Thomas Sailer   ioctl code reworked (vmalloc/vfree removed)
- *	Alan Cox	modularisation, fixed sound_mem allocs.
+ *	Thomas Sailer   	ioctl code reworked (vmalloc/vfree removed)
+ *	Alan Cox		modularisation, fixed sound_mem allocs.
+ *	Christoph Hellwig	Adapted to module_init/module_exit
+ *	Arnaldo C. de Melo	get rid of check_region, use request_region for
+ *				OPL4, release it on exit, some cleanups.
  *
  * Status
  *	Believed to work. Badly needs rewriting a bit to support multiple
  *	OPL3 devices.
  */
 
-#include <linux/config.h>
+#include <linux/init.h>
 #include <linux/module.h>
 #include <linux/delay.h>
 
@@ -30,11 +33,9 @@
  */
 
 #include "sound_config.h"
-#include "soundmodule.h"
-
-#ifdef CONFIG_YM3812
 
 #include "opl3.h"
+#include "opl3_hw.h"
 
 #define MAX_VOICE	18
 #define OFFS_4OP	11
@@ -173,6 +174,15 @@ int opl3_detect(int ioaddr, int *osp)
 			"structure \n ");
 		return 0;
 	}
+
+	memset(devc, 0, sizeof(*devc));
+	strcpy(devc->fm_info.name, "OPL2");
+
+	if (!request_region(ioaddr, 4, devc->fm_info.name)) {
+		printk(KERN_WARNING "opl3: I/O port 0x%x already in use\n", ioaddr);
+		goto cleanup_devc;
+	}
+
 	devc->osp = osp;
 	devc->base = ioaddr;
 
@@ -188,7 +198,7 @@ int opl3_detect(int ioaddr, int *osp)
 		signature != 0x0f)
 	{
 		MDB(printk(KERN_INFO "OPL3 not detected %x\n", signature));
-		return 0;
+		goto cleanup_region;
 	}
 
 	if (signature == 0x06)		/* OPL2 */
@@ -215,7 +225,7 @@ int opl3_detect(int ioaddr, int *osp)
 			detected_model = 4;
 		}
 
-		if (!check_region(ioaddr - 8, 2))	/* OPL4 port is free */
+		if (request_region(ioaddr - 8, 2, "OPL4"))	/* OPL4 port was free */
 		{
 			int tmp;
 
@@ -233,7 +243,10 @@ int opl3_detect(int ioaddr, int *osp)
 				udelay(10);
 			}
 			else
+			{ /* release OPL4 port */
+				release_region(ioaddr - 8, 2);
 				detected_model = 3;
+			}
 		}
 		opl3_command(ioaddr + 2, OPL3_MODE_REGISTER, 0);
 	}
@@ -247,6 +260,12 @@ int opl3_detect(int ioaddr, int *osp)
 								 * Melodic mode.
 								 */
 	return 1;
+cleanup_region:
+	release_region(ioaddr, 4);
+cleanup_devc:
+	kfree(devc);
+	devc = NULL;
+	return 0;
 }
 
 static int opl3_kill_note  (int devno, int voice, int note, int velocity)
@@ -769,7 +788,6 @@ static int opl3_open(int dev, int mode)
 
 	if (devc->busy)
 		return -EBUSY;
-	MOD_INC_USE_COUNT;
 	devc->busy = 1;
 
 	devc->v_alloc->max_voice = devc->nr_voice = (devc->model == 2) ? 18 : 9;
@@ -798,7 +816,6 @@ static void opl3_close(int dev)
 	devc->fm_info.perc_mode = 0;
 
 	opl3_reset(dev);
-	MOD_DEC_USE_COUNT;
 }
 
 static void opl3_hw_control(int dev, unsigned char *event)
@@ -1061,30 +1078,31 @@ static void opl3_setup_voice(int dev, int voice, int chn)
 
 static struct synth_operations opl3_operations =
 {
-	"OPL",
-	NULL,
-	0,
-	SYNTH_TYPE_FM,
-	FM_TYPE_ADLIB,
-	opl3_open,
-	opl3_close,
-	opl3_ioctl,
-	opl3_kill_note,
-	opl3_start_note,
-	opl3_set_instr,
-	opl3_reset,
-	opl3_hw_control,
-	opl3_load_patch,
-	opl3_aftertouch,
-	opl3_controller,
-	opl3_panning,
-	opl3_volume_method,
-	opl3_bender,
-	opl3_alloc_voice,
-	opl3_setup_voice
+	owner:		THIS_MODULE,
+	id:		"OPL",
+	info:		NULL,
+	midi_dev:	0,
+	synth_type:	SYNTH_TYPE_FM,
+	synth_subtype:	FM_TYPE_ADLIB,
+	open:		opl3_open,
+	close:		opl3_close,
+	ioctl:		opl3_ioctl,
+	kill_note:	opl3_kill_note,
+	start_note:	opl3_start_note,
+	set_instr:	opl3_set_instr,
+	reset:		opl3_reset,
+	hw_control:	opl3_hw_control,
+	load_patch:	opl3_load_patch,
+	aftertouch:	opl3_aftertouch,
+	controller:	opl3_controller,
+	panning:	opl3_panning,
+	volume_method:	opl3_volume_method,
+	bender:		opl3_bender,
+	alloc_voice:	opl3_alloc_voice,
+	setup_voice:	opl3_setup_voice
 };
 
-int opl3_init(int ioaddr, int *osp)
+int opl3_init(int ioaddr, int *osp, struct module *owner)
 {
 	int i;
 	int me;
@@ -1101,12 +1119,7 @@ int opl3_init(int ioaddr, int *osp)
 		return -1;
 	}
 
-	memset((char *) devc, 0x00, sizeof(*devc));
-	devc->osp = osp;
-	devc->base = ioaddr;
-
 	devc->nr_voice = 9;
-	strcpy(devc->fm_info.name, "OPL2");
 
 	devc->fm_info.device = 0;
 	devc->fm_info.synth_type = SYNTH_TYPE_FM;
@@ -1131,6 +1144,10 @@ int opl3_init(int ioaddr, int *osp)
 	opl3_operations.info = &devc->fm_info;
 
 	synth_devs[me] = &opl3_operations;
+
+	if (owner)
+		synth_devs[me]->owner = owner;
+	
 	sequencer_init();
 	devc->v_alloc = &opl3_operations.alloc;
 	devc->chn_info = &opl3_operations.chn_info[0];
@@ -1174,54 +1191,63 @@ int opl3_init(int ioaddr, int *osp)
 	return me;
 }
 
-#ifdef MODULE
+EXPORT_SYMBOL(opl3_init);
+EXPORT_SYMBOL(opl3_detect);
 
-/*
- *    We provide OPL3 functions.
- */
+static int me;
 
-int io = -1;
-int me;
+static int io = -1;
 
-int init_module (void)
+MODULE_PARM(io, "i");
+
+static int __init init_opl3 (void)
 {
 	printk(KERN_INFO "YM3812 and OPL-3 driver Copyright (C) by Hannu Savolainen, Rob Hooft 1993-1996\n");
+
 	if (io != -1)	/* User loading pure OPL3 module */
 	{
-    		if (check_region(io, 4))
-    		{
-			printk(KERN_WARNING "opl3: I/O port 0x%x already in use\n", io);
-			return 0;
-    		}
 		if (!opl3_detect(io, NULL))
 		{
 			return -ENODEV;
 		}
-		me = opl3_init(io, NULL);
-		request_region(io,4,devc->fm_info.name);
 
+		me = opl3_init(io, NULL, THIS_MODULE);
 	}
-	SOUND_LOCK;
+
 	return 0;
 }
 
-void cleanup_module(void)
+static void __exit cleanup_opl3(void)
 {
-	if (devc)
+	if (devc && io != -1)
 	{
-		if(devc->base)
+		if (devc->base) {
 			release_region(devc->base,4);
+			if (devc->is_opl4)
+				release_region(devc->base - 8, 2);
+		}
 		kfree(devc);
 		devc = NULL;
 		sound_unload_synthdev(me);
 	}
-	SOUND_LOCK_END;
 }
 
-#endif
+module_init(init_opl3);
+module_exit(cleanup_opl3);
 
-EXPORT_SYMBOL(opl3_init);
-EXPORT_SYMBOL(opl3_detect);
-MODULE_PARM(io, "i");
+#ifndef MODULE
+static int __init setup_opl3(char *str)
+{
+        /* io  */
+	int ints[2];
+	
+	str = get_options(str, ARRAY_SIZE(ints), ints);
+	
+	io = ints[1];
 
+	return 1;
+}
+
+__setup("opl3=", setup_opl3);
 #endif
+MODULE_LICENSE("GPL");

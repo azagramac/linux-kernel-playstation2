@@ -1,7 +1,9 @@
+/* $USAGI: ipip.c,v 1.22 2002/01/27 04:40:47 yoshfuji Exp $ */
+
 /*
  *	Linux NET3:	IP/IP protocol decoder. 
  *
- *	Version: $Id: ipip.c,v 1.24 1998/10/03 09:37:35 davem Exp $
+ *	Version: $Id: ipip.c,v 1.50 2001/10/02 02:22:36 davem Exp $
  *
  *	Authors:
  *		Sam Lantinga (slouken@cs.ucdavis.edu)  02/01/95
@@ -18,6 +20,7 @@
  *              Carlos Picoto   :       GRE over IP support
  *		Alexey Kuznetsov:	Reworked. Really, now it is truncated version of ipv4/ip_gre.c.
  *					I do not want to merge them together.
+ *		Fred L. Templin	:	ISATAP support.
  *
  *	This program is free software; you can redistribute it and/or
  *	modify it under the terms of the GNU General Public License
@@ -93,6 +96,7 @@
  */
 
  
+#include <linux/config.h>
 #include <linux/module.h>
 #include <linux/types.h>
 #include <linux/sched.h>
@@ -103,28 +107,38 @@
 #include <linux/in.h>
 #include <linux/tcp.h>
 #include <linux/udp.h>
+#include <linux/icmpv6.h>
 #include <linux/if_arp.h>
 #include <linux/mroute.h>
 #include <linux/init.h>
+#include <linux/netfilter_ipv4.h>
+#include <linux/security.h>
 
+#ifdef CONFIG_NET_IPIP_IPV6
+#include <net/ipv6.h>
+#include <net/addrconf.h>
+#endif
 #include <net/sock.h>
 #include <net/ip.h>
 #include <net/icmp.h>
 #include <net/protocol.h>
 #include <net/ipip.h>
+#include <net/inet_ecn.h>
 
 #define HASH_SIZE  16
 #define HASH(addr) ((addr^(addr>>4))&0xF)
 
-static int ipip_fb_tunnel_init(struct device *dev);
-static int ipip_tunnel_init(struct device *dev);
+static int ipip_fb_tunnel_init(struct net_device *dev);
+static int ipip_tunnel_init(struct net_device *dev);
 
-static struct device ipip_fb_tunnel_dev = {
-	NULL, 0x0, 0x0, 0x0, 0x0, 0, 0, 0, 0, 0, NULL, ipip_fb_tunnel_init,
+static struct net_device ipip_fb_tunnel_dev = {
+	name:	"tunl0",
+	init:	ipip_fb_tunnel_init,
 };
 
 static struct ip_tunnel ipip_fb_tunnel = {
-	NULL, &ipip_fb_tunnel_dev, {0, }, 0, 0, 0, 0, 0, 0, 0, {"tunl0", }
+	dev:	&ipip_fb_tunnel_dev,
+	parms:	{ name:	"tunl0", }
 };
 
 static struct ip_tunnel *tunnels_r_l[HASH_SIZE];
@@ -133,7 +147,15 @@ static struct ip_tunnel *tunnels_l[HASH_SIZE];
 static struct ip_tunnel *tunnels_wc[1];
 static struct ip_tunnel **tunnels[4] = { tunnels_wc, tunnels_l, tunnels_r, tunnels_r_l };
 
-static struct ip_tunnel * ipip_tunnel_lookup(u32 remote, u32 local)
+#ifndef CONFIG_NET_IPIP_IPV6
+static
+#endif
+rwlock_t ipip_lock = RW_LOCK_UNLOCKED;
+
+#ifndef CONFIG_NET_IPIP_IPV6
+static
+#endif
+struct ip_tunnel * ipip_tunnel_lookup(u32 remote, u32 local)
 {
 	unsigned h0 = HASH(remote);
 	unsigned h1 = HASH(local);
@@ -157,12 +179,10 @@ static struct ip_tunnel * ipip_tunnel_lookup(u32 remote, u32 local)
 	return NULL;
 }
 
-struct ip_tunnel * ipip_tunnel_locate(struct ip_tunnel_parm *parms, int create)
+static __inline__ struct ip_tunnel **__ipip_bucket(struct ip_tunnel_parm *parms)
 {
 	u32 remote = parms->iph.daddr;
 	u32 local = parms->iph.saddr;
-	struct ip_tunnel *t, **tp, *nt;
-	struct device *dev;
 	unsigned h = 0;
 	int prio = 0;
 
@@ -174,7 +194,46 @@ struct ip_tunnel * ipip_tunnel_locate(struct ip_tunnel_parm *parms, int create)
 		prio |= 1;
 		h ^= HASH(local);
 	}
-	for (tp = &tunnels[prio][h]; (t = *tp) != NULL; tp = &t->next) {
+	return &tunnels[prio][h];
+}
+
+static struct ip_tunnel **ipip_bucket(struct ip_tunnel *t)
+{
+	return __ipip_bucket(&t->parms);
+}
+
+static void ipip_tunnel_unlink(struct ip_tunnel *t)
+{
+	struct ip_tunnel **tp;
+
+	for (tp = ipip_bucket(t); *tp; tp = &(*tp)->next) {
+		if (t == *tp) {
+			write_lock_bh(&ipip_lock);
+			*tp = t->next;
+			write_unlock_bh(&ipip_lock);
+			break;
+		}
+	}
+}
+
+static void ipip_tunnel_link(struct ip_tunnel *t)
+{
+	struct ip_tunnel **tp = ipip_bucket(t);
+
+	t->next = *tp;
+	write_lock_bh(&ipip_lock);
+	*tp = t;
+	write_unlock_bh(&ipip_lock);
+}
+
+struct ip_tunnel * ipip_tunnel_locate(struct ip_tunnel_parm *parms, int create)
+{
+	u32 remote = parms->iph.daddr;
+	u32 local = parms->iph.saddr;
+	struct ip_tunnel *t, **tp, *nt;
+	struct net_device *dev;
+
+	for (tp = __ipip_bucket(parms); (t = *tp) != NULL; tp = &t->next) {
 		if (local == t->parms.iph.saddr && remote == t->parms.iph.daddr)
 			return t;
 	}
@@ -191,27 +250,27 @@ struct ip_tunnel * ipip_tunnel_locate(struct ip_tunnel_parm *parms, int create)
 	dev->priv = (void*)(dev+1);
 	nt = (struct ip_tunnel*)dev->priv;
 	nt->dev = dev;
-	dev->name = nt->parms.name;
 	dev->init = ipip_tunnel_init;
+	dev->features |= NETIF_F_DYNALLOC;
 	memcpy(&nt->parms, parms, sizeof(*parms));
+	nt->parms.name[IFNAMSIZ-1] = '\0';
+	strcpy(dev->name, nt->parms.name);
 	if (dev->name[0] == 0) {
 		int i;
 		for (i=1; i<100; i++) {
 			sprintf(dev->name, "tunl%d", i);
-			if (dev_get(dev->name) == NULL)
+			if (__dev_get_by_name(dev->name) == NULL)
 				break;
 		}
 		if (i==100)
 			goto failed;
-		memcpy(parms->name, dev->name, IFNAMSIZ);
+		memcpy(nt->parms.name, dev->name, IFNAMSIZ);
 	}
 	if (register_netdevice(dev) < 0)
 		goto failed;
 
-	start_bh_atomic();
-	nt->next = t;
-	*tp = nt;
-	end_bh_atomic();
+	dev_hold(dev);
+	ipip_tunnel_link(nt);
 	/* Do not decrement MOD_USE_COUNT here. */
 	return nt;
 
@@ -221,40 +280,25 @@ failed:
 	return NULL;
 }
 
-static void ipip_tunnel_destroy(struct device *dev)
+static void ipip_tunnel_destructor(struct net_device *dev)
 {
-	struct ip_tunnel *t, **tp;
-	struct ip_tunnel *t0 = (struct ip_tunnel*)dev->priv;
-	u32 remote = t0->parms.iph.daddr;
-	u32 local = t0->parms.iph.saddr;
-	unsigned h = 0;
-	int prio = 0;
-
-	if (dev == &ipip_fb_tunnel_dev) {
-		tunnels_wc[0] = NULL;
-		return;
-	}
-
-	if (remote) {
-		prio |= 2;
-		h ^= HASH(remote);
-	}
-	if (local) {
-		prio |= 1;
-		h ^= HASH(local);
-	}
-	for (tp = &tunnels[prio][h]; (t = *tp) != NULL; tp = &t->next) {
-		if (t == t0) {
-			*tp = t->next;
-			kfree(dev);
-			MOD_DEC_USE_COUNT;
-			break;
-		}
+	if (dev != &ipip_fb_tunnel_dev) {
+		MOD_DEC_USE_COUNT;
 	}
 }
 
+static void ipip_tunnel_uninit(struct net_device *dev)
+{
+	if (dev == &ipip_fb_tunnel_dev) {
+		write_lock_bh(&ipip_lock);
+		tunnels_wc[0] = NULL;
+		write_unlock_bh(&ipip_lock);
+	} else
+		ipip_tunnel_unlink((struct ip_tunnel*)dev->priv);
+	dev_put(dev);
+}
 
-void ipip_err(struct sk_buff *skb, unsigned char *dp, int len)
+void ipip_err(struct sk_buff *skb, u32 info)
 {
 #ifndef I_WISH_WORLD_WERE_PERFECT
 
@@ -262,13 +306,10 @@ void ipip_err(struct sk_buff *skb, unsigned char *dp, int len)
    8 bytes of packet payload. It means, that precise relaying of
    ICMP in the real Internet is absolutely infeasible.
  */
-	struct iphdr *iph = (struct iphdr*)dp;
+	struct iphdr *iph = (struct iphdr*)skb->data;
 	int type = skb->h.icmph->type;
 	int code = skb->h.icmph->code;
 	struct ip_tunnel *t;
-
-	if (len < sizeof(struct iphdr))
-		return;
 
 	switch (type) {
 	default:
@@ -298,17 +339,20 @@ void ipip_err(struct sk_buff *skb, unsigned char *dp, int len)
 		break;
 	}
 
+	read_lock(&ipip_lock);
 	t = ipip_tunnel_lookup(iph->daddr, iph->saddr);
 	if (t == NULL || t->parms.iph.daddr == 0)
-		return;
+		goto out;
 	if (t->parms.iph.ttl == 0 && type == ICMP_TIME_EXCEEDED)
-		return;
+		goto out;
 
 	if (jiffies - t->err_time < IPTUNNEL_ERR_TIMEO)
 		t->err_count++;
 	else
 		t->err_count = 1;
 	t->err_time = jiffies;
+out:
+	read_unlock(&ipip_lock);
 	return;
 #else
 	struct iphdr *iph = (struct iphdr*)dp;
@@ -429,32 +473,94 @@ void ipip_err(struct sk_buff *skb, unsigned char *dp, int len)
 #endif
 }
 
-int ipip_rcv(struct sk_buff *skb, unsigned short len)
+#ifdef CONFIG_NET_IPIP_IPV6
+extern void ipip6_err(struct sk_buff *skb, u32 info);
+#endif
+
+static inline void ipip_ecn_decapsulate(struct iphdr *iph, struct sk_buff *skb)
+{
+	if (INET_ECN_is_ce(iph->tos) &&
+	    INET_ECN_is_not_ce(skb->nh.iph->tos))
+		IP_ECN_set_ce(skb->nh.iph);
+}
+
+int ipip_rcv(struct sk_buff *skb)
 {
 	struct iphdr *iph;
 	struct ip_tunnel *tunnel;
+	u16 proto;
+	int hdrlen;
+
+	switch(skb->nh.iph->protocol) {
+	case IPPROTO_IPIP:
+		proto = __constant_htons(ETH_P_IP);
+		hdrlen = sizeof(struct iphdr);
+		break;
+#ifdef CONFIG_NET_IPIP_IPV6
+	case IPPROTO_IPV6:
+		proto = __constant_htons(ETH_P_IPV6);
+		hdrlen = sizeof(struct ipv6hdr);
+		break;
+#endif
+	default:
+		if (net_ratelimit())
+			printk(KERN_WARNING
+				"ipip_rcv(): unsupported protocol (%u)\n",
+				skb->nh.iph->protocol);
+		goto protounreach;
+	}
+
+	if (!pskb_may_pull(skb, hdrlen))
+		goto out;
 
 	iph = skb->nh.iph;
 	skb->mac.raw = skb->nh.raw;
-	skb->nh.raw = skb_pull(skb, skb->h.raw - skb->data);
+	skb->nh.raw = skb->data;
 	memset(&(IPCB(skb)->opt), 0, sizeof(struct ip_options));
-	skb->protocol = __constant_htons(ETH_P_IP);
-	skb->ip_summed = 0;
+	skb->protocol = proto;
 	skb->pkt_type = PACKET_HOST;
 
+	read_lock(&ipip_lock);
 	if ((tunnel = ipip_tunnel_lookup(iph->saddr, iph->daddr)) != NULL) {
+		if (tunnel->parms.iph.protocol != 0 &&
+		    tunnel->parms.iph.protocol != iph->protocol) {
+			read_unlock(&ipip_lock);
+			goto protounreach;
+		}
 		tunnel->stat.rx_packets++;
 		tunnel->stat.rx_bytes += skb->len;
 		skb->dev = tunnel->dev;
 		dst_release(skb->dst);
 		skb->dst = NULL;
+#ifdef CONFIG_NETFILTER
+		nf_conntrack_put(skb->nfct);
+		skb->nfct = NULL;
+#ifdef CONFIG_NETFILTER_DEBUG
+		skb->nf_debug = 0;
+#endif
+#endif
+		security_ip_decapsulate(skb);
+		ipip_ecn_decapsulate(iph, skb);
 		netif_rx(skb);
+		read_unlock(&ipip_lock);
 		return 0;
 	}
-
+	read_unlock(&ipip_lock);
+protounreach:
 	icmp_send(skb, ICMP_DEST_UNREACH, ICMP_PROT_UNREACH, 0);
+out:
 	kfree_skb(skb);
 	return 0;
+}
+
+#ifdef CONFIG_NET_IPIP_IPV6
+extern int ipip6_rcv(struct sk_buff *skb);
+#endif
+
+/* Need this wrapper because NF_HOOK takes the function address */
+static inline int do_ip_send(struct sk_buff *skb)
+{
+	return ip_send(skb);
 }
 
 /*
@@ -462,7 +568,7 @@ int ipip_rcv(struct sk_buff *skb, unsigned short len)
  *	and that skb is filled properly by that function.
  */
 
-static int ipip_tunnel_xmit(struct sk_buff *skb, struct device *dev)
+static int ipip_tunnel_xmit(struct sk_buff *skb, struct net_device *dev)
 {
 	struct ip_tunnel *tunnel = (struct ip_tunnel*)dev->priv;
 	struct net_device_stats *stats = &tunnel->stat;
@@ -470,8 +576,11 @@ static int ipip_tunnel_xmit(struct sk_buff *skb, struct device *dev)
 	u8     tos = tunnel->parms.iph.tos;
 	u16    df = tiph->frag_off;
 	struct rtable *rt;     			/* Route to the other host */
-	struct device *tdev;			/* Device to other host */
+	struct net_device *tdev;			/* Device to other host */
 	struct iphdr  *old_iph = skb->nh.iph;
+#ifdef CONFIG_NET_IPIP_IPV6
+	struct ipv6hdr *iph6 = skb->nh.ipv6h;
+#endif
 	struct iphdr  *iph;			/* Our new IP header */
 	int    max_headroom;			/* The extra header space needed */
 	u32    dst = tiph->daddr;
@@ -482,19 +591,117 @@ static int ipip_tunnel_xmit(struct sk_buff *skb, struct device *dev)
 		goto tx_error;
 	}
 
-	if (skb->protocol != __constant_htons(ETH_P_IP))
-		goto tx_error;
+	switch(skb->protocol) {
+	case __constant_htons(ETH_P_IP):
+		if (tunnel->parms.iph.protocol &&
+		    tunnel->parms.iph.protocol != IPPROTO_IPIP)
+			goto tx_error;
+		if (tos&1)
+			tos = old_iph->tos;
+		break;
+#ifdef CONFIG_NET_IPIP_IPV6
+	case __constant_htons(ETH_P_IPV6):
+		if (tunnel->parms.iph.protocol &&
+		    tunnel->parms.iph.protocol != IPPROTO_IPV6)
+			goto tx_error;
+#ifdef CONFIG_IPV6_ISATAP
+		/*
+		 * Intra-Site Automatic Tunnel Addressing Protocol (ISATAP)
+		 * (draft-ietf-ngtrans-isatap-01.txt). Connects IPv6 hosts
+		 * and routers within predominantly IPv4-based networks.
+		 *
+		 * Fred Templin  <templin@erg.sri.com>
+		 * Nathan Lutchansky <lutchann@litech.org>
+		 */
+		if (tunnel->parms.sit_mode == SITMODE_ISATAP) {
+			int v6type = ipv6_addr_type(&iph6->daddr);
 
-	if (tos&1)
-		tos = old_iph->tos;
+			/*
+			 * Unicast. Assume source address selection already 
+			 * performed by ipv6_get_saddr(). If v6dst on-link with 
+			 * v6src (matches to /96), tunnel to V4ADDR encapsulated 
+			 * in v6dst. Else, check if v6dst on-link with nexthop. 
+			 * Else, tx_error. Accepts link/site-local or global
+			 * unicast; excludes all others.
+			 */
+			if (v6type & IPV6_ADDR_UNICAST) {
+
+				if (iph6->daddr.s6_addr32[2] == __constant_htonl(0x5efe)) {
+					dst = iph6->daddr.s6_addr32[3];
+				} else {
+					struct in6_addr *nexthop;
+					struct neighbour *neigh;
+
+					if ((v6type == IPV6_ADDR_UNICAST) &&
+					    skb->dst && (neigh = skb->dst->neighbour)) {
+						nexthop = (struct in6_addr*)&neigh->primary_key;
+						if (nexthop->s6_addr32[2] == __constant_htonl(0x5efe))
+							dst = nexthop->s6_addr32[3];
+					}
+				}
+		} else {
+			/*
+			 * Multicast. If 'All-Rtrs-Multicast', send to v4any. 
+			 * Else, tx_error. (If we are the ISATAP router or an 
+			 * ISATAP host with no 'sit_v4any', tx_error.)
+			 */
+			if (v6type & IPV6_ADDR_MULTICAST) {
+				if (ipv6_addr_is_ll_all_routers(&iph6->daddr))
+					dst = tunnel->parms.sit_v4any;
+			}
+		}
+			if (!dst)
+				goto tx_error;
+		}
+#endif	/* CONFIG_IPV6_ISATAP */
+		break;
+#endif
+	default:
+		goto tx_error;
+	}
 
 	if (!dst) {
-		/* NBMA tunnel */
-		if ((rt = (struct rtable*)skb->dst) == NULL) {
-			tunnel->stat.tx_fifo_errors++;
-			goto tx_error;
+		switch(skb->protocol){
+		case __constant_htons(ETH_P_IP):
+			/* NBMA tunnel */
+			if ((rt = (struct rtable*)skb->dst) == NULL) {
+				tunnel->stat.tx_fifo_errors++;
+				goto tx_error;
+			}
+			dst = rt->rt_gateway;
+			break;
+#ifdef CONFIG_NET_IPIP_IPV6
+		case __constant_htons(ETH_P_IPV6):
+		    {
+			struct in6_addr *addr6 = &iph6->daddr;
+			if (addr6->s6_addr16[0] == __constant_htons(0x2002)) {
+				memcpy(&dst, &addr6->s6_addr16[1], 4);
+			} else {
+				/* dst is zero */
+				struct neighbour *neigh = NULL;
+				if (skb->dst)
+					neigh = skb->dst->neighbour;
+				if (neigh == NULL) {
+					printk(KERN_DEBUG "tunl: nexthop == NULL\n");
+					goto tx_error;
+				}
+				addr6 = (struct in6_addr*)&neigh->primary_key;
+				if (IN6_IS_ADDR_UNSPECIFIED(addr6))
+					addr6 = &skb->nh.ipv6h->daddr;
+				if (IN6_IS_ADDR_V4COMPAT(addr6))
+					dst = addr6->s6_addr32[3];
+#ifdef CONFIG_IPV6_6TO4_NEXTHOP
+				else if (addr6->s6_addr16[0] == __constant_htons(0x2002)) 
+					memcpy(&dst, &addr6->s6_addr16[1], 4);
+#endif
+				else
+					goto tx_error_icmp;
+			}
+			break;
+		    }
+#endif
 		}
-		if ((dst = rt->rt_gateway) == 0)
+		if (!dst)
 			goto tx_error_icmp;
 	}
 
@@ -516,17 +723,39 @@ static int ipip_tunnel_xmit(struct sk_buff *skb, struct device *dev)
 		ip_rt_put(rt);
 		goto tx_error;
 	}
-	if (skb->dst && mtu < skb->dst->pmtu)
-		skb->dst->pmtu = mtu;
 
-	df |= (old_iph->frag_off&__constant_htons(IP_DF));
+	switch(skb->protocol){
+	case __constant_htons(ETH_P_IP):
+		if (skb->dst && mtu < skb->dst->pmtu)
+			skb->dst->pmtu = mtu;
 
-	if ((old_iph->frag_off&__constant_htons(IP_DF)) && mtu < ntohs(old_iph->tot_len)) {
-		icmp_send(skb, ICMP_DEST_UNREACH, ICMP_FRAG_NEEDED, htonl(mtu));
-		ip_rt_put(rt);
-		goto tx_error;
+		df |= (old_iph->frag_off&__constant_htons(IP_DF));
+
+		if ((old_iph->frag_off&__constant_htons(IP_DF)) && mtu < ntohs(old_iph->tot_len)) {
+			icmp_send(skb, ICMP_DEST_UNREACH, ICMP_FRAG_NEEDED, htonl(mtu));
+			ip_rt_put(rt);
+			goto tx_error;
+		}
+		break;
+
+#ifdef CONFIG_NET_IPIP_IPV6
+	case __constant_htons(ETH_P_IPV6):
+#if 0
+		if (mtu < IPV6_MIN_MTU) {
+			/* XXX: too small; we should fragment this packet? */
+			tunnel->stat.tx_carrier_errors++;
+			goto tx_error_icmp;
+		}
+#endif
+		if (skb->len > mtu && mtu > IPV6_MIN_MTU) {
+			icmpv6_send(skb, ICMPV6_PKT_TOOBIG, 0, mtu, dev);
+			ip_rt_put(rt);
+			goto tx_error;
+		}
+		df = mtu > IPV6_MIN_MTU ? __constant_htons(IP_DF) : 0;
+		break;
+#endif
 	}
-
 	if (tunnel->err_count > 0) {
 		if (jiffies - tunnel->err_time < IPTUNNEL_ERR_TIMEO) {
 			tunnel->err_count--;
@@ -569,22 +798,40 @@ static int ipip_tunnel_xmit(struct sk_buff *skb, struct device *dev)
 	iph 			=	skb->nh.iph;
 	iph->version		=	4;
 	iph->ihl		=	sizeof(struct iphdr)>>2;
-	iph->frag_off		=	df;
-	iph->protocol		=	IPPROTO_IPIP;
-	iph->tos		=	tos;
 	iph->daddr		=	rt->rt_dst;
 	iph->saddr		=	rt->rt_src;
 
-	if ((iph->ttl = tiph->ttl) == 0)
-		iph->ttl	=	old_iph->ttl;
+	iph->ttl		=	tiph->ttl;
+	iph->frag_off		=	df;
 
-	iph->tot_len		=	htons(skb->len);
-	iph->id			=	htons(ip_id_count++);
-	ip_send_check(iph);
+	switch(skb->protocol){
+	case __constant_htons(ETH_P_IP):
+		iph->protocol	=	IPPROTO_IPIP;
+		iph->tos	=	INET_ECN_encapsulate(tos, old_iph->tos);
+		if (iph->ttl == 0)
+			iph->ttl =	old_iph->ttl;
+		break;
+#ifdef CONFIG_NET_IPIP_IPV6
+	case __constant_htons(ETH_P_IPV6):
+		iph->protocol	=	IPPROTO_IPV6;
+		iph->tos	=	INET_ECN_encapsulate(tos, ip6_get_dsfield(iph6));
+		if (iph->ttl == 0)
+			iph->ttl =	iph6->hop_limit;
+		break;
+#endif
+	}
 
-	stats->tx_bytes += skb->len;
-	stats->tx_packets++;
-	ip_send(skb);
+#ifdef CONFIG_NETFILTER
+	nf_conntrack_put(skb->nfct);
+	skb->nfct = NULL;
+#ifdef CONFIG_NETFILTER_DEBUG
+	skb->nf_debug = 0;
+#endif
+#endif
+
+	security_ip_encapsulate(skb);
+
+	IPTUNNEL_XMIT();
 	tunnel->recursion--;
 	return 0;
 
@@ -598,7 +845,7 @@ tx_error:
 }
 
 static int
-ipip_tunnel_ioctl (struct device *dev, struct ifreq *ifr, int cmd)
+ipip_tunnel_ioctl (struct net_device *dev, struct ifreq *ifr, int cmd)
 {
 	int err = 0;
 	struct ip_tunnel_parm p;
@@ -634,13 +881,57 @@ ipip_tunnel_ioctl (struct device *dev, struct ifreq *ifr, int cmd)
 			goto done;
 
 		err = -EINVAL;
-		if (p.iph.version != 4 || p.iph.protocol != IPPROTO_IPIP ||
-		    p.iph.ihl != 5 || (p.iph.frag_off&__constant_htons(~IP_DF)))
+		if (p.iph.version != 4 || 
+		    (p.iph.protocol != 0
+		     && p.iph.protocol != IPPROTO_IPIP
+#ifdef CONFIG_NET_IPIP_IPV6
+		     && p.iph.protocol != IPPROTO_IPV6
+#endif
+		     ) || p.iph.ihl != 5 || (p.iph.frag_off&__constant_htons(~IP_DF)))
 			goto done;
 		if (p.iph.ttl)
 			p.iph.frag_off |= __constant_htons(IP_DF);
 
 		t = ipip_tunnel_locate(&p, cmd == SIOCADDTUNNEL);
+
+		if (dev != &ipip_fb_tunnel_dev && cmd == SIOCCHGTUNNEL &&
+		    t != &ipip_fb_tunnel) {
+			if (t != NULL) {
+				if (t->dev != dev) {
+					err = -EEXIST;
+					break;
+				}
+			} else {
+				if (((dev->flags&IFF_POINTOPOINT) && !p.iph.daddr) ||
+				    (!(dev->flags&IFF_POINTOPOINT) && p.iph.daddr)) {
+					err = -EINVAL;
+					break;
+				}
+				t = (struct ip_tunnel*)dev->priv;
+				ipip_tunnel_unlink(t);
+#ifdef CONFIG_NET_IPIP_IPV6
+				if (p.iph.protocol == IPPROTO_IPV6) {
+#ifdef	CONFIG_IPV6_ISATAP
+					/* ISATAP tunnel MUST NOT have daddr */
+					if (p.sit_mode == SITMODE_ISATAP) {
+						if (p.iph.daddr) {
+							err = -EINVAL;
+							break;
+						}
+						t->parms.sit_v4any = p.sit_v4any;
+					}
+					t->parms.sit_mode = p.sit_mode;
+#endif
+				}
+#endif
+				t->parms.iph.saddr = p.iph.saddr;
+				t->parms.iph.daddr = p.iph.daddr;
+				memcpy(dev->dev_addr, &p.iph.saddr, 4);
+				memcpy(dev->broadcast, &p.iph.daddr, 4);
+				ipip_tunnel_link(t);
+				netdev_state_change(dev);
+			}
+		}
 
 		if (t) {
 			err = 0;
@@ -670,6 +961,7 @@ ipip_tunnel_ioctl (struct device *dev, struct ifreq *ifr, int cmd)
 			err = -EPERM;
 			if (t == &ipip_fb_tunnel)
 				goto done;
+			dev = t->dev;
 		}
 		err = unregister_netdevice(dev);
 		break;
@@ -683,12 +975,12 @@ done:
 	return err;
 }
 
-static struct net_device_stats *ipip_tunnel_get_stats(struct device *dev)
+static struct net_device_stats *ipip_tunnel_get_stats(struct net_device *dev)
 {
 	return &(((struct ip_tunnel*)dev->priv)->stat);
 }
 
-static int ipip_tunnel_change_mtu(struct device *dev, int new_mtu)
+static int ipip_tunnel_change_mtu(struct net_device *dev, int new_mtu)
 {
 	if (new_mtu < 68 || new_mtu > 0xFFF8 - sizeof(struct iphdr))
 		return -EINVAL;
@@ -696,17 +988,16 @@ static int ipip_tunnel_change_mtu(struct device *dev, int new_mtu)
 	return 0;
 }
 
-static void ipip_tunnel_init_gen(struct device *dev)
+static void ipip_tunnel_init_gen(struct net_device *dev)
 {
 	struct ip_tunnel *t = (struct ip_tunnel*)dev->priv;
 
-	dev->destructor		= ipip_tunnel_destroy;
+	dev->uninit		= ipip_tunnel_uninit;
+	dev->destructor		= ipip_tunnel_destructor;
 	dev->hard_start_xmit	= ipip_tunnel_xmit;
 	dev->get_stats		= ipip_tunnel_get_stats;
 	dev->do_ioctl		= ipip_tunnel_ioctl;
 	dev->change_mtu		= ipip_tunnel_change_mtu;
-
-	dev_init_buffers(dev);
 
 	dev->type		= ARPHRD_TUNNEL;
 	dev->hard_header_len 	= LL_MAX_HEADER + sizeof(struct iphdr);
@@ -718,9 +1009,9 @@ static void ipip_tunnel_init_gen(struct device *dev)
 	memcpy(dev->broadcast, &t->parms.iph.daddr, 4);
 }
 
-static int ipip_tunnel_init(struct device *dev)
+static int ipip_tunnel_init(struct net_device *dev)
 {
-	struct device *tdev = NULL;
+	struct net_device *tdev = NULL;
 	struct ip_tunnel *tunnel;
 	struct iphdr *iph;
 
@@ -739,7 +1030,7 @@ static int ipip_tunnel_init(struct device *dev)
 	}
 
 	if (!tdev && tunnel->parms.link)
-		tdev = dev_get_by_index(tunnel->parms.link);
+		tdev = __dev_get_by_index(tunnel->parms.link);
 
 	if (tdev) {
 		dev->hard_header_len = tdev->hard_header_len + sizeof(struct iphdr);
@@ -751,20 +1042,20 @@ static int ipip_tunnel_init(struct device *dev)
 }
 
 #ifdef MODULE
-static int ipip_fb_tunnel_open(struct device *dev)
+static int ipip_fb_tunnel_open(struct net_device *dev)
 {
 	MOD_INC_USE_COUNT;
 	return 0;
 }
 
-static int ipip_fb_tunnel_close(struct device *dev)
+static int ipip_fb_tunnel_close(struct net_device *dev)
 {
 	MOD_DEC_USE_COUNT;
 	return 0;
 }
 #endif
 
-__initfunc(int ipip_fb_tunnel_init(struct device *dev))
+int __init ipip_fb_tunnel_init(struct net_device *dev)
 {
 	struct iphdr *iph;
 
@@ -776,51 +1067,66 @@ __initfunc(int ipip_fb_tunnel_init(struct device *dev))
 
 	iph = &ipip_fb_tunnel.parms.iph;
 	iph->version		= 4;
+#ifndef CONFIG_NET_IPIP_IPV6
 	iph->protocol		= IPPROTO_IPIP;
+#endif
 	iph->ihl		= 5;
 
+	dev_hold(dev);
 	tunnels_wc[0]		= &ipip_fb_tunnel;
 	return 0;
 }
 
 static struct inet_protocol ipip_protocol = {
-  ipip_rcv,             /* IPIP handler          */
-  ipip_err,             /* TUNNEL error control */
-  0,                    /* next                 */
-  IPPROTO_IPIP,         /* protocol ID          */
-  0,                    /* copy                 */
-  NULL,                 /* data                 */
-  "IPIP"                /* name                 */
+	handler:	ipip_rcv,
+	err_handler:	ipip_err,
+	protocol:	IPPROTO_IPIP,
+	name:		"IPIP"
 };
 
-#ifdef MODULE
-int init_module(void) 
-#else
-__initfunc(int ipip_init(void))
+#ifdef CONFIG_NET_IPIP_IPV6
+static struct inet_protocol ipip6_protocol = {
+	handler:	ipip6_rcv,
+	err_handler:	ipip6_err,
+	protocol:	IPPROTO_IPV6,
+	name:		"IPv6"
+};
 #endif
+
+static char banner[] __initdata =
+#ifdef CONFIG_NET_IPIP_IPV6
+	KERN_INFO "IPv{4,6} over IPv4 tunneling driver\n";
+#else
+	KERN_INFO "IPv4 over IPv4 tunneling driver\n";
+#endif
+
+int __init ipip_init(void)
 {
-	printk(KERN_INFO "IPv4 over IPv4 tunneling driver\n");
+	printk(banner);
 
 	ipip_fb_tunnel_dev.priv = (void*)&ipip_fb_tunnel;
-	ipip_fb_tunnel_dev.name = ipip_fb_tunnel.parms.name;
-#ifdef MODULE
 	register_netdev(&ipip_fb_tunnel_dev);
-#else
-	register_netdevice(&ipip_fb_tunnel_dev);
-#endif
-
 	inet_add_protocol(&ipip_protocol);
+#ifdef CONFIG_NET_IPIP_IPV6
+	inet_add_protocol(&ipip6_protocol);
+#endif
 	return 0;
 }
 
-#ifdef MODULE
-
-void cleanup_module(void)
+static void __exit ipip_fini(void)
 {
+#ifdef CONFIG_NET_IPIP_IPV6
+	if ( inet_del_protocol(&ipip6_protocol) < 0 )
+		printk(KERN_INFO "ipip close: can't remove ipv6 protocol\n");
+#endif
 	if ( inet_del_protocol(&ipip_protocol) < 0 )
 		printk(KERN_INFO "ipip close: can't remove protocol\n");
 
-	unregister_netdevice(&ipip_fb_tunnel_dev);
+	unregister_netdev(&ipip_fb_tunnel_dev);
 }
 
+#ifdef MODULE
+module_init(ipip_init);
 #endif
+module_exit(ipip_fini);
+MODULE_LICENSE("GPL");

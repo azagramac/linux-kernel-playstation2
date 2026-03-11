@@ -1,12 +1,12 @@
 /*
  *
- *        Copyright (C) 2000  Sony Computer Entertainment Inc.
+ *        Copyright (C) 2000, 2002  Sony Computer Entertainment Inc.
  *
  * This file is subject to the terms and conditions of the GNU General
  * Public License Version 2. See the file "COPYING" in the main
  * directory of this archive for more details.
  *
- * $Id: inode.c,v 1.14 2001/03/29 12:25:58 nakamura Exp $
+ * $Id: inode.c,v 1.1.2.3 2002/04/18 04:54:54 takemura Exp $
  */
 #define __NO_VERSION__
 #include <linux/module.h>
@@ -21,6 +21,7 @@
 #include <linux/config.h>
 #include <linux/time.h>
 
+#include <asm/time.h>
 #include <asm/system.h>
 #include <asm/uaccess.h>
 
@@ -29,19 +30,22 @@
 
 extern void free_ps2mcfs_entry(struct ps2mcfs_dirent *);
 void ps2mcfs_read_inode(struct inode *);
-void ps2mcfs_write_inode(struct inode *);
-int ps2mcfs_statfs(struct super_block *, struct statfs *, int);
+void ps2mcfs_write_inode(struct inode *, int);
+int ps2mcfs_statfs(struct super_block *, struct statfs *);
 void ps2mcfs_umount_begin(struct super_block *);
 
 static void ps2mcfs_put_inode(struct inode *inode)
 {
-	struct ps2mcfs_dirent *de = inode->u.generic_ip;
+	struct ps2mcfs_dirent *de;
 
+	de = inode->u.generic_ip;
 	if (de) {
+		char buf[PS2MC_NAME_MAX + 1];
+
+		ps2mc_terminate_name(buf, de->name, de->namelen);
 		TRACE("ps2mcfs_put_inode(%p): %s, icount=%d\n",
-		      inode, ps2mcfs_terminate_name(de->name, de->namelen),
-		      inode->i_count);
-		if (inode->i_count == 1)
+		      inode, buf, atomic_read(&inode->i_count));
+		if (atomic_read(&inode->i_count) == 1)
 			ps2mcfs_free_fd(de);
 	}
 
@@ -49,7 +53,7 @@ static void ps2mcfs_put_inode(struct inode *inode)
 	 * Kill off unused inodes ... VFS will unhash and
 	 * delete the inode if we set i_nlink to zero.
 	 */
-	if (inode->i_count == 1)
+	if (atomic_read(&inode->i_count) == 1)
 		inode->i_nlink = 0;
 }
 
@@ -58,15 +62,21 @@ static void ps2mcfs_put_inode(struct inode *inode)
  */
 static void ps2mcfs_delete_inode(struct inode *inode)
 {
-	struct ps2mcfs_dirent *de = inode->u.generic_ip;
+	struct ps2mcfs_dirent *de;
 
+	ps2sif_lock(ps2mcfs_lock, "mcfs_delete_inode");
+	de = inode->u.generic_ip;
 	if (de) {
-		TRACE("ps2mcfs_delete_inode(%p): %s\n",
-		      inode, ps2mcfs_terminate_name(de->name, de->namelen));
+		char buf[PS2MC_NAME_MAX + 1];
+
+		ps2mc_terminate_name(buf, de->name, de->namelen);
+		TRACE("ps2mcfs_delete_inode(%p): %s\n", inode, buf);
+		de->inode = NULL;		/* failsafe */
+		inode->u.generic_ip = NULL;	/* failsafe */
 		ps2mcfs_unref_dirent(de);
-		inode->u.generic_ip = NULL;
-		de->inode = NULL;
 	}
+	clear_inode(inode);
+	ps2sif_unlock(ps2mcfs_lock);
 }
 
 #ifdef PS2MCFS_DEBUG
@@ -74,20 +84,18 @@ static char *
 ps2mcfs_ctime(time_t t)
 {
 	static char tmpbuf[32];
-	void mkdate(unsigned long, unsigned int *, unsigned int *,
-		    unsigned int *, unsigned int *, unsigned int *,
-		    unsigned int *, unsigned int *);
+	struct rtc_time date;
 
-	unsigned int year, mon, day, hour, min, sec;
-	mkdate(t, &year, &mon, &day, &hour, &min, &sec, NULL);
+	to_tm(t, &date);
 	sprintf(tmpbuf, "%04d.%02d.%02d %02d:%02d:%02d",
-		year, mon, day, hour, min, sec);
+		date.tm_year, date.tm_mon, date.tm_mday,
+		date.tm_hour, date.tm_min, date.tm_sec);
 	return (tmpbuf);
 }
 #endif
 
-static int
-ps2mcfs_notify_change(struct dentry *dentry, struct iattr *attr)
+int
+ps2mcfs_setattr(struct dentry *dentry, struct iattr *attr)
 {
 	int res, flags;
 	struct inode *inode = dentry->d_inode;
@@ -96,7 +104,7 @@ ps2mcfs_notify_change(struct dentry *dentry, struct iattr *attr)
 	struct ps2mc_dirent mcdirent;
 
 	path = ps2mcfs_get_path(de);
-	TRACE("ps2mcfs_notify_change(%s)\n", path);
+	TRACE("ps2mcfs_setattr(%s)\n", path);
 	ps2mcfs_put_path(de, path);
 
 	/*
@@ -106,13 +114,13 @@ ps2mcfs_notify_change(struct dentry *dentry, struct iattr *attr)
 		return (res);
 
 #ifdef PS2MCFS_DEBUG
-	DPRINT(DBG_INFO, "ps2mcfs_notify_change():");
+	DPRINT(DBG_INFO, "ps2mcfs_setattr():");
 	if (attr->ia_valid & ATTR_UID)
-		DPRINTK(DBG_INFO, " uid %ld->%ld", inode->i_uid, attr->ia_uid);
+		DPRINTK(DBG_INFO, " uid %d->%d", inode->i_uid, attr->ia_uid);
 	if (attr->ia_valid & ATTR_GID)
-		DPRINTK(DBG_INFO, " gid %ld->%ld", inode->i_gid, attr->ia_gid);
+		DPRINTK(DBG_INFO, " gid %d->%d", inode->i_gid, attr->ia_gid);
 	if (attr->ia_valid & ATTR_SIZE)
-		DPRINTK(DBG_INFO, " size %ld->%ld", inode->i_size, attr->ia_size);
+		DPRINTK(DBG_INFO, " size %lld->%lld", inode->i_size, attr->ia_size);
 	if (attr->ia_valid & ATTR_ATIME)
 		DPRINTK(DBG_INFO, " atime %ld->%ld", inode->i_atime, attr->ia_atime);
 	if (attr->ia_valid & ATTR_MTIME)
@@ -120,7 +128,7 @@ ps2mcfs_notify_change(struct dentry *dentry, struct iattr *attr)
 	if (attr->ia_valid & ATTR_CTIME)
 		DPRINTK(DBG_INFO, " ctime %ld->%ld", inode->i_ctime, attr->ia_ctime);
 	if (attr->ia_valid & ATTR_MODE)
-		DPRINTK(DBG_INFO, " mode %lx->%lx", inode->i_mode, attr->ia_mode);
+		DPRINTK(DBG_INFO, " mode %x->%x", inode->i_mode, attr->ia_mode);
 	DPRINTK(DBG_INFO, "\n");
 #endif
 
@@ -170,22 +178,16 @@ void ps2mcfs_put_super(struct super_block *sb)
 
 	TRACE("ps2mcfs_put_super(dev=%s)\n", kdevname(sb->s_dev));
 	ps2mcfs_put_root(MINOR(sb->s_dev));
-
-	MOD_DEC_USE_COUNT;
 }
 
 static struct super_operations ps2mcfs_sops = { 
-	ps2mcfs_read_inode,
-	ps2mcfs_write_inode,
-	ps2mcfs_put_inode,
-	ps2mcfs_delete_inode,	/* delete_inode(struct inode *) */
-	ps2mcfs_notify_change,	/* notify_change */
-	ps2mcfs_put_super,	/* put_super */
-	NULL,			/* write_super */
-	ps2mcfs_statfs,
-	NULL,			/* remount_fs */
-	NULL,			/* clear_inode */
-	ps2mcfs_umount_begin,	/* umount_begin */
+	read_inode:	ps2mcfs_read_inode,
+	write_inode:	ps2mcfs_write_inode,
+	put_inode:	ps2mcfs_put_inode,
+	delete_inode:	ps2mcfs_delete_inode,
+	put_super:	ps2mcfs_put_super,
+	statfs:		ps2mcfs_statfs,
+	umount_begin:	ps2mcfs_umount_begin,
 };
 
 
@@ -240,9 +242,6 @@ struct super_block *ps2mcfs_read_super(struct super_block *sb, void *data,
 		return (NULL);
 	}
 
-	MOD_INC_USE_COUNT;
-
-	lock_super(sb);
 	sb->s_blocksize_bits = 10;
 	sb->s_blocksize = (1 << sb->s_blocksize_bits);
 	sb->s_magic = PS2MCFS_SUPER_MAGIC;
@@ -251,26 +250,22 @@ struct super_block *ps2mcfs_read_super(struct super_block *sb, void *data,
 		goto errout;
 	if ((root_inode = iget(sb, root->dirent->ino)) == NULL)
 		goto errout;
-	sb->s_root = d_alloc_root(root_inode, NULL);
+	sb->s_root = d_alloc_root(root_inode);
 	if (!sb->s_root)
 		goto errout;
-	unlock_super(sb);
+
 	return sb;
 
 errout:
 	if (root_inode) iput(root_inode);
 	sb->s_dev = 0;
-	unlock_super(sb);
-
-	MOD_DEC_USE_COUNT;
 
 	return NULL;
 }
 
-int ps2mcfs_statfs(struct super_block *sb, struct statfs *buf, int bufsiz)
+int ps2mcfs_statfs(struct super_block *sb, struct statfs *buf)
 {
 	int res;
-	struct statfs tmp;
 	struct ps2mc_cardinfo info;
 
 	TRACE("ps2mcfs_statfs(card%02x)\n", MINOR(sb->s_dev));
@@ -278,22 +273,22 @@ int ps2mcfs_statfs(struct super_block *sb, struct statfs *buf, int bufsiz)
 	if ((res = ps2mc_getinfo(MINOR(sb->s_dev), &info)) < 0)
 		return res;
 
-	memset(&tmp, 0, sizeof(struct statfs));
-	tmp.f_type = PS2MCFS_SUPER_MAGIC;
-	tmp.f_namelen = PS2MC_NAME_MAX;
+	memset(buf, 0, sizeof(struct statfs));
+	buf->f_type = PS2MCFS_SUPER_MAGIC;
+	buf->f_namelen = PS2MC_NAME_MAX;
 
 	if (info.type == PS2MC_TYPE_PS2) {
-		tmp.f_bsize = info.blocksize;
-		tmp.f_blocks = info.totalblocks;
-		tmp.f_bfree = info.freeblocks;
-		tmp.f_bavail = info.freeblocks;
+		buf->f_bsize = info.blocksize;
+		buf->f_blocks = info.totalblocks;
+		buf->f_bfree = info.freeblocks;
+		buf->f_bavail = info.freeblocks;
 #if 0
 		tmp.f_files = 0;
 		tmp.f_ffree = 0;
 #endif
 	}
 
-	return copy_to_user(buf, &tmp, bufsiz) ? -EFAULT : 0;
+	return (0);
 }
 
 void ps2mcfs_umount_begin(struct super_block *sb)
@@ -320,14 +315,15 @@ void ps2mcfs_read_inode(struct inode * inode)
 	inode->i_uid = 0;
 	inode->i_gid = 0;
 
+	ps2sif_lock(ps2mcfs_lock, "mcfs_read_inode");
 	if ((de = ps2mcfs_find_dirent_ino(inode->i_ino)) == NULL) {
 		printk(KERN_CRIT "ps2mcfs: can't find dirent!\n");
-		return;
+		goto out;
 	}
 #ifdef PS2MCFS_DEBUG
 	if (inode->u.generic_ip != NULL) {
 		printk(KERN_CRIT "ps2mcfs: inode isn't clean!\n");
-		return;
+		goto out;
 	}
 #endif
 	inode->u.generic_ip = de;
@@ -338,6 +334,8 @@ void ps2mcfs_read_inode(struct inode * inode)
 		if (de->parent == NULL)
 			ps2mcfs_setup_fake_root(de->root);
 	}
+ out:
+	ps2sif_unlock(ps2mcfs_lock);
 
 	return;
 }
@@ -349,11 +347,13 @@ int ps2mcfs_update_inode(struct inode * inode)
 	struct ps2mcfs_dirent *de;
 	const char *path;
 
+	ps2sif_lock(ps2mcfs_lock, "mcfs_update_inode");
 	de = inode->u.generic_ip;
 
 	path = ps2mcfs_get_path(de);
 	if (*path == '\0') {
-		return -ENAMETOOLONG;
+		res = -ENAMETOOLONG;
+		goto out;
 	}
 	TRACE("ps2mcfs_update_inode(%s)\n", path);
 
@@ -361,23 +361,25 @@ int ps2mcfs_update_inode(struct inode * inode)
 	ps2mcfs_put_path(de, path);
 	if (res <= 0) {
 		if (de->parent == NULL)
-			return ps2mcfs_setup_fake_root(de->root);
-		return (res);
+			res = ps2mcfs_setup_fake_root(de->root);
+		goto out;
 	}
 
 	if (buf.mode & S_IFDIR) {
 		/* count up how many entries in it */
-		if ((res = ps2mcfs_countdir(de)) < 0) {
-			return (res);
-		}
+		if ((res = ps2mcfs_countdir(de)) < 0)
+			goto out;
 		/* root directory doesn't contains '.' and '..' entries */
 		if (de->parent == NULL)
 			res += 2;
 		inode->i_nlink = res;
 		inode->i_op = &ps2mcfs_dir_inode_operations;
+		inode->i_fop = &ps2mcfs_dir_operations;
 	} else {
 		inode->i_nlink = 1;
 		inode->i_op = &ps2mcfs_file_inode_operations;
+		inode->i_fop = &ps2mcfs_file_operations;
+		inode->i_mapping->a_ops = &ps2mcfs_addrspace_operations;
 	}
 
 	inode->i_mtime = buf.mtime;
@@ -389,11 +391,14 @@ int ps2mcfs_update_inode(struct inode * inode)
 	inode->i_blocks = (buf.size + inode->i_blksize - 1) / inode->i_blksize;
 	inode->i_uid = de->root->opts.uid;
 	inode->i_gid = de->root->opts.gid;
+	res = 0;
+ out:
+	ps2sif_unlock(ps2mcfs_lock);
 
-	return (0);
+	return (res);
 }
 
-void ps2mcfs_write_inode(struct inode * inode)
+void ps2mcfs_write_inode(struct inode * inode, int wait)
 {
 	TRACE("ps2mcfs_write_inode(inode=%p): ino=%ld\n", inode, inode->i_ino);
 }

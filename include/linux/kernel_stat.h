@@ -1,9 +1,10 @@
 #ifndef _LINUX_KERNEL_STAT_H
 #define _LINUX_KERNEL_STAT_H
 
+#include <linux/config.h>
 #include <asm/irq.h>
 #include <linux/smp.h>
-#include <linux/tasks.h>
+#include <linux/threads.h>
 
 /*
  * 'kernel_stat.h' contains the definitions needed for doing
@@ -11,21 +12,23 @@
  * used by rstatd/perfmeter
  */
 
-#define DK_NDRIVE 4
+#define DK_MAX_MAJOR 16
+#define DK_MAX_DISK 16
 
 struct kernel_stat {
-	unsigned int cpu_user, cpu_nice, cpu_system;	
 	unsigned int per_cpu_user[NR_CPUS],
 	             per_cpu_nice[NR_CPUS],
 	             per_cpu_system[NR_CPUS];
-	unsigned int dk_drive[DK_NDRIVE];
-	unsigned int dk_drive_rio[DK_NDRIVE];
-	unsigned int dk_drive_wio[DK_NDRIVE];
-	unsigned int dk_drive_rblk[DK_NDRIVE];
-	unsigned int dk_drive_wblk[DK_NDRIVE];
+	unsigned int dk_drive[DK_MAX_MAJOR][DK_MAX_DISK];
+	unsigned int dk_drive_rio[DK_MAX_MAJOR][DK_MAX_DISK];
+	unsigned int dk_drive_wio[DK_MAX_MAJOR][DK_MAX_DISK];
+	unsigned int dk_drive_rblk[DK_MAX_MAJOR][DK_MAX_DISK];
+	unsigned int dk_drive_wblk[DK_MAX_MAJOR][DK_MAX_DISK];
 	unsigned int pgpgin, pgpgout;
 	unsigned int pswpin, pswpout;
+#if !defined(CONFIG_ARCH_S390)
 	unsigned int irqs[NR_CPUS][NR_IRQS];
+#endif
 	unsigned int ipackets, opackets;
 	unsigned int ierrors, oerrors;
 	unsigned int collisions;
@@ -34,10 +37,11 @@ struct kernel_stat {
 
 extern struct kernel_stat kstat;
 
+#if !defined(CONFIG_ARCH_S390)
 /*
  * Number of interrupts per specific IRQ source, since bootup
  */
-extern inline int kstat_irqs (int irq)
+static inline int kstat_irqs (int irq)
 {
 	int i, sum=0;
 
@@ -46,5 +50,6 @@ extern inline int kstat_irqs (int irq)
 
 	return sum;
 }
+#endif
 
 #endif /* _LINUX_KERNEL_STAT_H */

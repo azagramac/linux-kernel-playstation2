@@ -2,23 +2,24 @@
  * sound/gus2_midi.c
  *
  * The low level driver for the GUS Midi Interface.
- */
-/*
+ *
+ *
  * Copyright (C) by Hannu Savolainen 1993-1997
  *
  * OSS/Free for Linux is distributed under the GNU GENERAL PUBLIC LICENSE (GPL)
  * Version 2 (June 1991). See the "COPYING" file distributed with this software
  * for more info.
+ *
+ * Changes:
+ * 11-10-2000	Bartlomiej Zolnierkiewicz <bkz@linux-ide.org>
+ *		Added __init to gus_midi_init()
  */
-#include <linux/config.h>
 
-
+#include <linux/init.h>
 #include "sound_config.h"
 
+#include "gus.h"
 #include "gus_hw.h"
-
-#ifdef CONFIG_GUS
-#ifdef CONFIG_MIDI
 
 static int      midi_busy = 0, input_opened = 0;
 static int      my_dev;
@@ -191,26 +192,20 @@ static int gus_midi_buffer_status(int dev)
 
 static struct midi_operations gus_midi_operations =
 {
-	{
-		"Gravis UltraSound Midi", 0, 0, SNDCARD_GUS
-	},
-	&std_midi_synth,
-	{0},
-	gus_midi_open,
-	gus_midi_close,
-	NULL, /* ioctl */
-	gus_midi_out,
-	gus_midi_start_read,
-	gus_midi_end_read,
-	gus_midi_kick,
-	NULL,			/*
-				 * command
-				 */
-	gus_midi_buffer_status,
-	NULL
+	owner:		THIS_MODULE,
+	info:		{"Gravis UltraSound Midi", 0, 0, SNDCARD_GUS},
+	converter:	&std_midi_synth,
+	in_info:	{0},
+	open:		gus_midi_open,
+	close:		gus_midi_close,
+	outputc:	gus_midi_out,
+	start_read:	gus_midi_start_read,
+	end_read:	gus_midi_end_read,
+	kick:		gus_midi_kick,
+	buffer_status:	gus_midi_buffer_status,
 };
 
-void gus_midi_init(struct address_info *hw_config)
+void __init gus_midi_init(struct address_info *hw_config)
 {
 	int dev = sound_alloc_mididev();
 
@@ -265,6 +260,3 @@ void gus_midi_interrupt(int dummy)
 	}
 	restore_flags(flags);
 }
-
-#endif
-#endif

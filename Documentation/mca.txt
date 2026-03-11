@@ -19,13 +19,13 @@ this.  The typical probe code looks like the following:
 	#include <linux/mca.h>
 
 	unsigned char pos2, pos3, pos4, pos5;
-	struct device* dev;
+	struct net_device* dev;
 	int slot;
 
 	if( MCA_bus ) {
 		slot = mca_find_adapter( ADAPTER_ID, 0 );
 		if( slot == MCA_NOTFOUND ) {
-			return ENODEV;
+			return -ENODEV;
 		}
 		/* optional - see below */
 		mca_set_adapter_name( slot, "adapter name & description" );
@@ -37,7 +37,7 @@ this.  The typical probe code looks like the following:
 		pos4 = mca_read_stored_pos( slot, 4 );
 		pos5 = mca_read_stored_pos( slot, 5 );
 	} else {
-		return ENODEV;
+		return -ENODEV;
 	}
 
 	/* extract configuration from pos[2345] and set everything up */
@@ -114,7 +114,7 @@ Your typical proc function will look something like this:
 
 	static int
 	dev_getinfo( char* buf, int slot, void* d ) {
-		struct device* dev = (struct device*) d;
+		struct net_device* dev = (struct net_device*) d;
 		int len = 0;
 
 		len += sprintf( buf+len, "Device: %s\n", dev->name );

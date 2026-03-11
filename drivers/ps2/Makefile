@@ -5,101 +5,60 @@
 # removes any old dependencies. DON'T put your own dependencies here
 # unless it's something special (ie not a .c file).
 #
-# Note 2! The CFLAGS definitions are now inherited from the
-# parent makes..
-#
 
+subdir-y			+= mcfs
+mod-subdirs			+= mcfs
 
-SUB_DIRS     := mcfs
-ifeq ($(CONFIG_T10000),y)
-  SUB_DIRS += t10000
-endif
-MOD_SUB_DIRS := $(SUB_DIRS)
-ALL_SUB_DIRS := $(SUB_DIRS)
+O_TARGET			:= ps2.o
+obj-y				:=
+obj-m				:=
+obj-n				:=
+obj-				:=
 
-L_TARGET := ps2.a
-MX_OBJS  :=
-LX_OBJS  := 
-MI_OBJS  :=
-MIX_OBJS :=
+export-objs			= mc.o pad.o
 
-PAD_OBJS := pad.o joystick.o
-CDVD_OBJS := cdvd.o cdvdiop.o
-SD_OBJS := sd.o sdmixer.o sdcnv.o
-MC_OBJS := mcdir.o mcfile.o mcdev.o
-MC_XOBJS := mc.o
-RTC_OBJS := rtc.o
+ps2pad-objs			:= pad.o
+ps2js-objs			:= joystick.o
+ps2cdvd-objs			:= cdvd.o cdvdaltdev.o cdvddev.o cdvdutil.o
+ps2sd-objs			:= sd.o sdmixer.o sdcnv.o iopmem.o
+ps2mc-objs			:= mc.o mcdir.o mcfile.o mcdev.o
+ps2rm-objs			:= rm.o
+ps2sysconf-objs			:= sysconf.o
+ps2sysproc-objs			:= sysproc.o
+ps2smap-objs			:= smap.o
+ps2dev-objs			:= ps2dev.o ps2event.o ps2mem.o ps2dma.o ps2image.o
 
-ifeq ($(CONFIG_PS2_PAD),y)
-  L_OBJS += $(PAD_OBJS)
-else
-  ifeq ($(CONFIG_PS2_PAD),m)
-    M_OBJS += ps2pad.o
-    MI_OBJS += $(PAD_OBJS)
-  endif
-endif
-
-ifeq ($(CONFIG_PS2_CDVD),y)
-  L_OBJS += $(CDVD_OBJS)
-else
-  ifeq ($(CONFIG_PS2_CDVD),m)
-    M_OBJS += ps2cdvd.o
-    MI_OBJS += $(CDVD_OBJS)
-  endif
-endif
-
-ifeq ($(CONFIG_PS2_SD),y)
-  L_OBJS += $(SD_OBJS)
-else
-  ifeq ($(CONFIG_PS2_SD),m)
-    M_OBJS += ps2sd.o
-    MI_OBJS += $(SD_OBJS)
-  endif
-endif
-
-ifeq ($(CONFIG_PS2_MC),y)
-  L_OBJS += $(MC_XOBJS) $(MC_OBJS)
-else
-  ifeq ($(CONFIG_PS2_MC),m)
-    M_OBJS += ps2mc.o
-    MI_OBJS += $(MC_OBJS)
-    MIX_OBJS += $(MC_XOBJS) 
-  endif
-endif
-
-ifeq ($(CONFIG_PS2_RTC),y)
-  L_OBJS += $(RTC_OBJS)
-else
-  ifeq ($(CONFIG_PS2_RTC),m)
-    M_OBJS += ps2rtc.o
-    MI_OBJS += $(RTC_OBJS)
-  endif
-endif
-
-# PS2 ethernet
-ifeq ($(CONFIG_PS2_ETHER_SMAP),y)
-    L_OBJS += smap.o
-    L_OBJS += smaprpc.o
-else
-  ifeq ($(CONFIG_PS2_ETHER_SMAP),m)
-    M_OBJS += smap.o
-    M_OBJS += smaprpc.o
-  endif
-endif
+obj-$(CONFIG_PS2_PAD)		+= ps2pad.o
+obj-$(CONFIG_PS2_PAD_JS)	+= ps2js.o
+obj-$(CONFIG_PS2_CDVD)		+= ps2cdvd.o
+obj-$(CONFIG_PS2_SD)		+= ps2sd.o
+obj-$(CONFIG_PS2_MC)		+= ps2mc.o
+obj-$(CONFIG_PS2_RM)		+= ps2rm.o
+obj-$(CONFIG_PS2_SYSCONF)	+= ps2sysconf.o 
+obj-$(CONFIG_PS2_SYSPROC)	+= ps2sysproc.o 
+obj-$(CONFIG_PS2_ETHER_SMAP)	+= ps2smap.o
+obj-$(CONFIG_PS2_PS2DEV)	+= ps2devmod.o
+obj-y				+= mcfs/ps2mcfsarc.o
 
 include $(TOPDIR)/Rules.make
 
-ps2pad.o: $(PAD_OBJS)
-	$(LD) $(LD_RFLAG) -o $@ -r $(PAD_OBJS)
-
-ps2cdvd.o: $(CDVD_OBJS)
-	$(LD) $(LD_RFLAG) -o $@ -r $(CDVD_OBJS)
-
-ps2sd.o: $(SD_OBJS)
-	$(LD) $(LD_RFLAG) -o $@ -r $(SD_OBJS)
-
-ps2mc.o: $(MC_XOBJS) $(MC_OBJS)
-	$(LD) $(LD_RFLAG) -o $@ -r $(MC_XOBJS) $(MC_OBJS)
-
-ps2rtc.o: $(RTC_OBJS)
-	$(LD) $(LD_RFLAG) -o $@ -r $(RTC_OBJS)
+ps2pad.o: $(ps2pad-objs)
+	$(LD) -r -o $@ $(ps2pad-objs)
+ps2js.o: $(ps2js-objs)
+	$(LD) -r -o $@ $(ps2js-objs)
+ps2cdvd.o: $(ps2cdvd-objs)
+	$(LD) -r -o $@ $(ps2cdvd-objs)
+ps2sd.o: $(ps2sd-objs)
+	$(LD) -r -o $@ $(ps2sd-objs)
+ps2mc.o: $(ps2mc-objs)
+	$(LD) -r -o $@ $(ps2mc-objs)
+ps2rm.o: $(ps2rm-objs)
+	$(LD) -r -o $@ $(ps2rm-objs)
+ps2sysconf.o: $(ps2sysconf-objs)
+	$(LD) -r -o $@ $(ps2sysconf-objs)
+ps2sysproc.o: $(ps2sysproc-objs)
+	$(LD) -r -o $@ $(ps2sysproc-objs)
+ps2smap.o: $(ps2smap-objs)
+	$(LD) -r -o $@ $(ps2smap-objs)
+ps2devmod.o: $(ps2dev-objs)
+	$(LD) -r -o $@ $(ps2dev-objs)

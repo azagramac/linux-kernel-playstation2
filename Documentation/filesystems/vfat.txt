@@ -29,8 +29,8 @@ uni_xlate=<bool> -- Translate unhandled Unicode characters to special
 		 a '?' is used when no translation is possible.  The
 		 escape character is ':' because it is otherwise
 		 illegal on the vfat filesystem.  The escape sequence
-		 that gets used, where u is the unicode character, is:
-			':', (u & 0x3f), ((u>>6) & 0x3f), (u>>12),
+		 that gets used is ':' and the four digits of hexadecimal
+		 unicode.
 posix=<bool>  -- Allow names of same letters, different case such as
                  'LongFileName' and 'longfilename' to coexist.  This has some
                  problems currently because 8.3 conflicts are not handled
@@ -48,15 +48,20 @@ check=s|r|n   -- Case sensitivity checking setting.
                  r: relaxed, case insensitive
                  n: normal, default setting, currently case insensitive
 
+shortname=lower|win95|winnt|mixed
+	      -- Shortname display/create setting.
+		 lower: convert to lowercase for display,
+			emulate the Windows 95 rule for create.
+		 win95: emulate the Windows 95 rule for display/create.
+		 winnt: emulate the Windows NT rule for display/create.
+		 mixed: emulate the Windows NT rule for display,
+			emulate the Windows 95 rule for create.
+		 Default setting is `lower'.
+
 <bool>: 0,1,yes,no,true,false
 
 TODO
 ----------------------------------------------------------------------
-* When only shortnames exist, translate them from the codepage character
-  set to the iocharset.  Currently, translations only occur when longnames
-  exist.  To translate, first convert from codepage to Unicode and then
-  to the output character set.
-
 * Need to get rid of the raw scanning stuff.  Instead, always use
   a get next directory entry approach.  The only thing left that uses
   raw scanning is the directory renaming code.
@@ -177,7 +182,7 @@ panicking.  To this end, a number of measures are taken:
 
 Because the extended FAT system is backward compatible, it is
 possible for old software to modify directory entries.  Measures must
-be taken to insure the validity of slots.  An extended FAT system can
+be taken to ensure the validity of slots.  An extended FAT system can
 verify that a slot does in fact belong to an 8.3 directory entry by
 the following:
 

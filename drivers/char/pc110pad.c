@@ -1,5 +1,9 @@
 /*
  *	Linux driver for the PC110 pad
+ */
+ 
+/**
+ * 	DOC: PC110 Digitizer Hardware
  *
  *	The pad provides triples of data. The first byte has
  *	0x80=bit 8 X, 0x01=bit 7 X, 0x08=bit 8 Y, 0x01=still down
@@ -7,13 +11,24 @@
  *	The third is bits 0-6 Y
  *
  *	This is read internally and used to synthesize a stream of
- *	triples in the form expected from a PS/2 device.
+ *	triples in the form expected from a PS/2 device. Specialist
+ *	applications can choose to obtain the pad data in other formats
+ *	including a debugging mode.
  *
- *	0.0 1997-05-16 Alan Cox <alan@cymru.net> - Pad reader
+ *	It would be good to add a joystick driver mode to this pad so
+ *	that doom and other game playing are better. One possible approach
+ *	would be to deactive the mouse mode while the joystick port is opened.
+ */
+ 
+/*
+ *	History
+ *
+ *	0.0 1997-05-16 Alan Cox <alan@redhat.com> - Pad reader
  *	0.1 1997-05-19 Robin O'Leary <robin@acm.org> - PS/2 emulation
  *	0.2 1997-06-03 Robin O'Leary <robin@acm.org> - tap gesture
- *	0.3 1997-06-27 Alan Cox <alan@cymru.net> - 2.1 commit
- *	0.4 1997-11-09 Alan Cox <alan@cymru.net> - Single Unix VFS API changes
+ *	0.3 1997-06-27 Alan Cox <alan@redhat.com> - 2.1 commit
+ *	0.4 1997-11-09 Alan Cox <alan@redhat.com> - Single Unix VFS API changes
+ *	0.5 2000-02-10 Alan Cox <alan@redhat.com> - 2.3.x cleanup, documentation
  */
 
 #include <linux/module.h>
@@ -26,56 +41,50 @@
 #include <linux/poll.h>
 #include <linux/ioport.h>
 #include <linux/interrupt.h>
+#include <linux/smp_lock.h>
+#include <linux/init.h>
 
 #include <asm/signal.h>
 #include <asm/io.h>
 #include <asm/irq.h>
+#include <asm/semaphore.h>
+#include <linux/spinlock.h>
 #include <asm/uaccess.h>
 
 #include "pc110pad.h"
 
 
 static struct pc110pad_params default_params = {
-	PC110PAD_PS2,	/* read mode */
-	50 MS,		/* bounce interval */
-	200 MS,		/* tap interval */
-	10,		/* IRQ */
-	0x15E0,		/* I/O port */
+	mode:			PC110PAD_PS2,
+	bounce_interval:	50 MS,
+	tap_interval:		200 MS,
+	irq:			10,
+	io:			0x15E0,
 };
-
 
 static struct pc110pad_params current_params;
 
 
 /* driver/filesystem interface management */
-static struct wait_queue *queue;
+static wait_queue_head_t queue;
 static struct fasync_struct *asyncptr;
-static int active=0;	/* number of concurrent open()s */
+static int active;	/* number of concurrent open()s */
+static struct semaphore reader_lock;
 
-
-/*
- * Utility to reset a timer to go off some time in the future.
- */
-
-static void set_timer_callback(struct timer_list *timer, int ticks)
-{
-	del_timer(timer);
-	timer->expires = jiffies+ticks;
-	add_timer(timer);
-}
-
-
-/*
- * Take care of letting any waiting processes know that
- * now would be a good time to do a read().  Called
- * whenever a state transition occurs, real or synthetic.
+/**
+ *	wake_readers:
+ *
+ *	Take care of letting any waiting processes know that
+ *	now would be a good time to do a read().  Called
+ *	whenever a state transition occurs, real or synthetic. Also
+ *	issue any SIGIO's to programs that use SIGIO on mice (eg
+ *	Executor)
  */
  
 static void wake_readers(void)
 {
 	wake_up_interruptible(&queue);
-	if(asyncptr)
-		kill_fasync(asyncptr, SIGIO);
+	kill_fasync(&asyncptr, SIGIO, POLL_IN);
 }
 
 
@@ -102,15 +111,18 @@ static void wake_readers(void)
  * up/down mouse events to be created by incrementing synthesize_tap.
  */
  
-static int button_pending=0;
-static int recent_transition=0;
-static int transition_count=0;
-static int synthesize_tap=0;
+static int button_pending;
+static int recent_transition;
+static int transition_count;
+static int synthesize_tap;
 static void tap_timeout(unsigned long data);
-static struct timer_list tap_timer = { NULL, NULL, 0, 0, tap_timeout };
+static struct timer_list tap_timer = { function: tap_timeout };
 
 
-/*
+/**
+ * tap_timeout:
+ * @data: Unused
+ *
  * This callback goes off a short time after an up/down transition;
  * before it goes off, transitions will be considered part of a
  * single PS/2 event and counted in transition_count.  Once the
@@ -122,7 +134,7 @@ static void tap_timeout(unsigned long data)
 {
 	if(!recent_transition)
 	{
-		printk("pc110pad: tap_timeout but no recent transition!\n");
+		printk(KERN_ERR "pc110pad: tap_timeout but no recent transition!\n");
 	}
 	if( transition_count==2 || transition_count==4 || transition_count==6 )
 	{
@@ -134,7 +146,9 @@ static void tap_timeout(unsigned long data)
 }
 
 
-/*
+/**
+ * notify_pad_up_down:
+ *
  * Called by the raw pad read routines when a (debounced) up/down
  * transition is detected.
  */
@@ -150,13 +164,20 @@ void notify_pad_up_down(void)
 		transition_count=1;
 		recent_transition=1;
 	}
-	set_timer_callback(&tap_timer, current_params.tap_interval);
+	mod_timer(&tap_timer, jiffies + current_params.tap_interval);
 
 	/* changes to transition_count can cause reported button to change */
 	button_pending = 1;
 	wake_readers();
 }
 
+/**
+ *	read_button:
+ *	@b: pointer to the button status.
+ *
+ *	The actual button state depends on what we are seeing. We have to check
+ *	for the tap gesture and also for dragging.
+ */
 
 static void read_button(int *b)
 {
@@ -197,13 +218,13 @@ static void read_button(int *b)
  */
 
 static int raw_data[3];
-static int raw_data_count=0;
-static int raw_x=0, raw_y=0;	/* most recent absolute co-ords read */
-static int raw_down=0;		/* raw up/down state */
-static int debounced_down=0;	/* up/down state after debounce processing */
+static int raw_data_count;
+static int raw_x, raw_y;	/* most recent absolute co-ords read */
+static int raw_down;		/* raw up/down state */
+static int debounced_down;	/* up/down state after debounce processing */
 static enum { NO_BOUNCE, JUST_GONE_UP, JUST_GONE_DOWN } bounce=NO_BOUNCE;
 				/* set just after an up/down transition */
-static int xy_pending=0;	/* set if new data have not yet been read */
+static int xy_pending;	/* set if new data have not yet been read */
 
 /* 
  * Timer goes off a short while after an up/down transition and copies
@@ -211,15 +232,20 @@ static int xy_pending=0;	/* set if new data have not yet been read */
  */
  
 static void bounce_timeout(unsigned long data);
-static struct timer_list bounce_timer = { NULL, NULL, 0, 0, bounce_timeout };
+static struct timer_list bounce_timer = { function: bounce_timeout };
 
+
+
+/**
+ * bounce_timeout:
+ * @data: Unused
+ *
+ * No further up/down transitions happened within the
+ * bounce period, so treat this as a genuine transition.
+ */
 
 static void bounce_timeout(unsigned long data)
 {
-	/*
-	 * No further up/down transitions happened within the
-	 * bounce period, so treat this as a genuine transition.
-	 */
 	switch(bounce)
 	{
 		case NO_BOUNCE:
@@ -228,7 +254,7 @@ static void bounce_timeout(unsigned long data)
 			 * Strange; the timer callback should only go off if
 			 * we were expecting to do bounce processing!
 			 */
-			printk("pc110pad, bounce_timeout: bounce flag not set!\n");
+			printk(KERN_WARNING "pc110pad, bounce_timeout: bounce flag not set!\n");
 			break;
 		}
 		case JUST_GONE_UP:
@@ -240,7 +266,7 @@ static void bounce_timeout(unsigned long data)
 			bounce=NO_BOUNCE;
 			if(debounced_down==raw_down)
 			{
-				printk("pc110pad, bounce_timeout: raw already debounced!\n");
+				printk(KERN_WARNING "pc110pad, bounce_timeout: raw already debounced!\n");
 			}
 			debounced_down=raw_down;
 
@@ -261,10 +287,17 @@ static void bounce_timeout(unsigned long data)
 }
 
 
-/*
+/**
+ * pad_irq:
+ * @irq: Interrupt number
+ * @ptr: Unused
+ * @regs: Unused
+ *
  * Callback when pad's irq goes off; copies values in to raw_* globals;
- * initiates debounce processing.
+ * initiates debounce processing. This isn't SMP safe however there are
+ * no SMP machines with a PC110 touchpad on them.
  */
+ 
 static void pad_irq(int irq, void *ptr, struct pt_regs *regs)
 {
 
@@ -322,8 +355,8 @@ static void pad_irq(int irq, void *ptr, struct pt_regs *regs)
 				else
 				{
 					bounce=JUST_GONE_DOWN;
-					set_timer_callback(&bounce_timer,
-						current_params.bounce_interval);
+					mod_timer(&bounce_timer,
+						jiffies+current_params.bounce_interval);
 					/* start new stroke/tap */
 					debounced_down=new_down;
 					notify_pad_up_down();
@@ -344,8 +377,8 @@ static void pad_irq(int irq, void *ptr, struct pt_regs *regs)
 				{
 					/* don't trust it yet */
 					bounce=JUST_GONE_UP;
-					set_timer_callback(&bounce_timer,
-						current_params.bounce_interval);
+					mod_timer(&bounce_timer,
+						jiffies+current_params.bounce_interval);
 				}
 			}
 		}
@@ -354,6 +387,18 @@ static void pad_irq(int irq, void *ptr, struct pt_regs *regs)
 	}
 }
 
+/**
+ *	read_raw_pad:
+ *	@down: set if the pen is down
+ *	@debounced: set if the debounced pen position is down
+ *	@x: X position
+ *	@y: Y position
+ *
+ *	Retrieve the data saved by the interrupt handler and indicate we
+ *	have no more pending XY to do. 
+ *
+ *	FIXME: We should switch to a spinlock for this.
+ */
 
 static void read_raw_pad(int *down, int *debounced, int *x, int *y)
 {
@@ -380,8 +425,14 @@ static void read_raw_pad(int *down, int *debounced, int *x, int *y)
  * will make much sense in that case.
  */
 static int read_bytes[3];
-static int read_byte_count=0;
+static int read_byte_count;
 
+/**
+ *	sample_raw:
+ *	@d: sample buffer
+ *
+ *	Retrieve a triple of sample data. 
+ */
 
 
 static void sample_raw(int d[3])
@@ -390,6 +441,14 @@ static void sample_raw(int d[3])
 	d[1]=raw_data[1];
 	d[2]=raw_data[2];
 }
+
+/**
+ *	sample_rare:
+ *	@d: sample buffer
+ *
+ *	Retrieve a triple of sample data and sanitize it. We do the needed
+ *	scaling and masking to get the current status.
+ */
 
 
 static void sample_rare(int d[3])
@@ -407,19 +466,39 @@ static void sample_rare(int d[3])
 	d[2]=thisy%256;
 }
 
+/**
+ *	sample_debug:
+ *	@d: sample buffer
+ *
+ *	Retrieve a triple of sample data and mix it up with the state 
+ *	information in the gesture parser. Not useful for normal users but
+ *	handy when debugging
+ */
 
 static void sample_debug(int d[3])
 {
 	int thisd, thisdd, thisx, thisy;
 	int b;
+	unsigned long flags;
+	
+	save_flags(flags);
 	cli();
 	read_raw_pad(&thisd, &thisdd, &thisx, &thisy);
 	d[0]=(thisd?0x80:0) | (thisdd?0x40:0) | bounce;
 	d[1]=(recent_transition?0x80:0)+transition_count;
 	read_button(&b);
 	d[2]=(synthesize_tap<<4) | (b?0x01:0);
-	sti();
+	restore_flags(flags);
 }
+
+/**
+ *	sample_ps2:
+ *	@d: sample buffer
+ *
+ *	Retrieve a triple of sample data and turn the debounced tap and
+ *	stroke information into what appears to be a PS/2 mouse. This means
+ *	the PC110 pad needs no funny application side support.
+ */
 
 
 static void sample_ps2(int d[3])
@@ -472,7 +551,16 @@ static void sample_ps2(int d[3])
 }
 
 
-
+/**
+ *	fasync_pad:
+ *	@fd:	file number for the file 
+ *	@filp:	file handle
+ *	@on:	1 to add, 0 to remove a notifier
+ *
+ *	Update the queue of asynchronous event notifiers. We can use the
+ *	same helper the mice do and that does almost everything we need.
+ */
+ 
 static int fasync_pad(int fd, struct file *filp, int on)
 {
 	int retval;
@@ -484,29 +572,46 @@ static int fasync_pad(int fd, struct file *filp, int on)
 }
 
 
-/*
- * close access to the pad
+/**
+ *	close_pad:
+ *	@inode: inode of pad
+ *	@file: file handle to pad
+ *
+ *	Close access to the pad. We turn the pad power off if this is the
+ *	last user of the pad. I've not actually measured the power draw but
+ *	the DOS driver is careful to do this so we follow suit.
  */
+ 
 static int close_pad(struct inode * inode, struct file * file)
 {
+	lock_kernel();
 	fasync_pad(-1, file, 0);
-	if (--active)
-		return 0;
-	outb(0x30, current_params.io+2);	/* switch off digitiser */
-	MOD_DEC_USE_COUNT;
+	if (!--active)
+		outb(0x30, current_params.io+2);  /* switch off digitiser */
+	unlock_kernel();
 	return 0;
 }
 
 
-/*
- * open access to the pad
+/**
+ *	open_pad:
+ *	@inode: inode of pad
+ *	@file: file handle to pad
+ *
+ *	Open access to the pad. We turn the pad off first (we turned it off
+ *	on close but if this is the first open after a crash the state is
+ *	indeterminate). The device has a small fifo so we empty that before
+ *	we kick it back into action.
  */
+ 
 static int open_pad(struct inode * inode, struct file * file)
 {
+	unsigned long flags;
+	
 	if (active++)
 		return 0;
-	MOD_INC_USE_COUNT;
 
+	save_flags(flags);
 	cli();
 	outb(0x30, current_params.io+2);	/* switch off digitiser */
 	pad_irq(0,0,0);		/* read to flush any pending bytes */
@@ -522,21 +627,37 @@ static int open_pad(struct inode * inode, struct file * file)
 	synthesize_tap=0;
 	del_timer(&bounce_timer);
 	del_timer(&tap_timer);
-	sti();
+	restore_flags(flags);
 
 	return 0;
 }
 
 
-/*
- * writes are disallowed
+/**
+ *	write_pad:
+ *	@file: File handle to the pad
+ *	@buffer: Unused
+ *	@count: Unused
+ *	@ppos: Unused
+ *
+ *	Writes are disallowed. A true PS/2 mouse lets you write stuff. Everyone
+ *	seems happy with this and not faking the write modes.
  */
+
 static ssize_t write_pad(struct file * file, const char * buffer, size_t count, loff_t *ppos)
 {
 	return -EINVAL;
 }
 
 
+/*
+ *	new_sample:
+ *	@d: sample buffer
+ *
+ *	Fetch a new sample according the current mouse mode the pad is 
+ *	using.
+ */
+ 
 void new_sample(int d[3])
 {
 	switch(current_params.mode)
@@ -549,27 +670,46 @@ void new_sample(int d[3])
 }
 
 
-/*
- * Read pad data.  Currently never blocks.
+/**
+ * read_pad:
+ * @file: File handle to pad
+ * @buffer: Target for the mouse data
+ * @count: Buffer length
+ * @ppos: Offset (unused)
+ *
+ * Read data from the pad. We use the reader_lock to avoid mess when there are
+ * two readers. This shouldnt be happening anyway but we play safe.
  */
+ 
 static ssize_t read_pad(struct file * file, char * buffer, size_t count, loff_t *ppos)
 {
 	int r;
 
+	down(&reader_lock);
 	for(r=0; r<count; r++)
 	{
 		if(!read_byte_count)
 			new_sample(read_bytes);
 		if(put_user(read_bytes[read_byte_count], buffer+r))
-			return -EFAULT;
+		{
+			r = -EFAULT;
+			break;
+		}
 		read_byte_count = (read_byte_count+1)%3;
 	}
+	up(&reader_lock);
 	return r;
 }
 
 
-/*
- * select for pad input
+/**
+ * pad_poll:
+ * @file: File of the pad device
+ * @wait: Poll table
+ *
+ * The pad is ready to read if there is a button or any position change
+ * pending in the queue. The reading and interrupt routines maintain the
+ * required state for us and do needed wakeups.
  */
 
 static unsigned int pad_poll(struct file *file, poll_table * wait)
@@ -581,6 +721,20 @@ static unsigned int pad_poll(struct file *file, poll_table * wait)
 }
 
 
+/**
+ *	pad_ioctl;
+ *	@inode: Inode of the pad
+ *	@file: File handle to the pad
+ *	@cmd: Ioctl command
+ *	@arg: Argument pointer
+ *
+ *	The PC110 pad supports two ioctls both of which use the pc110pad_params
+ *	structure. GETP queries the current pad status. SETP changes the pad
+ *	configuration. Changing configuration during normal mouse operations
+ *	may give momentarily odd results as things like tap gesture state
+ *	may be lost.
+ */
+ 
 static int pad_ioctl(struct inode *inode, struct file * file,
 	unsigned int cmd, unsigned long arg)
 {
@@ -612,79 +766,83 @@ static int pad_ioctl(struct inode *inode, struct file * file,
 		current_params.tap_interval	= new.tap_interval;
 		return 0;
 	}
-	return -ENOIOCTLCMD;
+	return -ENOTTY;
 }
 
 
 static struct file_operations pad_fops = {
-	NULL,		/* pad_seek */
-	read_pad,
-	write_pad,
-	NULL, 		/* pad_readdir */
-	pad_poll,
-	pad_ioctl,
-	NULL,		/* pad_mmap */
-	open_pad,
-	NULL,		/* flush */
-	close_pad,
-	NULL,		/* fsync */
-	fasync_pad,
-	NULL,		/* check_media_change */
-	NULL,		/* revalidate */
-	NULL		/* lock */
+	owner:		THIS_MODULE,
+	read:		read_pad,
+	write:		write_pad,
+	poll:		pad_poll,
+	ioctl:		pad_ioctl,
+	open:		open_pad,
+	release:	close_pad,
+	fasync:		fasync_pad,
 };
 
 
 static struct miscdevice pc110_pad = {
-	PC110PAD_MINOR, "pc110 pad", &pad_fops
+	minor:		PC110PAD_MINOR,
+	name:		"pc110 pad",
+	fops:		&pad_fops,
 };
 
 
-int pc110pad_init(void)
+/**
+ *	pc110pad_init_driver:
+ *
+ *	We configure the pad with the default parameters (that is PS/2 
+ *	emulation mode. We then claim the needed I/O and interrupt resources.
+ *	Finally as a matter of paranoia we turn the pad off until we are
+ *	asked to open it by an application.
+ */
+
+static char banner[] __initdata = KERN_INFO "PC110 digitizer pad at 0x%X, irq %d.\n";
+
+static int __init pc110pad_init_driver(void)
 {
+	init_MUTEX(&reader_lock);
 	current_params = default_params;
 
-	if(request_irq(current_params.irq, pad_irq, 0, "pc110pad", 0))
-	{
-		printk("pc110pad: Unable to get IRQ.\n");
+	if (request_irq(current_params.irq, pad_irq, 0, "pc110pad", 0)) {
+		printk(KERN_ERR "pc110pad: Unable to get IRQ.\n");
 		return -EBUSY;
 	}
-	if(check_region(current_params.io, 4))
-	{
-		printk("pc110pad: I/O area in use.\n");
+	if (!request_region(current_params.io, 4, "pc110pad"))	{
+		printk(KERN_ERR "pc110pad: I/O area in use.\n");
 		free_irq(current_params.irq,0);
 		return -EBUSY;
 	}
-	request_region(current_params.io, 4, "pc110pad");
-	printk("PC110 digitizer pad at 0x%X, irq %d.\n",
-		current_params.io,current_params.irq);
+	init_waitqueue_head(&queue);
+	printk(banner, current_params.io, current_params.irq);
 	misc_register(&pc110_pad);
 	outb(0x30, current_params.io+2);	/* switch off digitiser */
-	
 	return 0;
 }
 
-#ifdef MODULE
+/*
+ *	pc110pad_exit_driver:
+ *
+ *	Free the resources we acquired when the module was loaded. We also
+ *	turn the pad off to be sure we don't leave it using power.
+ */
 
-static void pc110pad_unload(void)
+static void __exit pc110pad_exit_driver(void)
 {
 	outb(0x30, current_params.io+2);	/* switch off digitiser */
-	if(current_params.irq)
+	if (current_params.irq)
 		free_irq(current_params.irq, 0);
-	current_params.irq=0;
+	current_params.irq = 0;
 	release_region(current_params.io, 4);
 	misc_deregister(&pc110_pad);
 }
 
+module_init(pc110pad_init_driver);
+module_exit(pc110pad_exit_driver);
 
+MODULE_AUTHOR("Alan Cox, Robin O'Leary");
+MODULE_DESCRIPTION("Driver for the touchpad on the IBM PC110 palmtop");
+MODULE_LICENSE("GPL");
 
-int init_module(void)
-{
-	return pc110pad_init();
-}
-
-void cleanup_module(void)
-{
-	pc110pad_unload();
-}
-#endif
+EXPORT_NO_SYMBOLS;

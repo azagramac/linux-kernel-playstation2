@@ -6,7 +6,7 @@
  * Public License Version 2. See the file "COPYING" in the main
  * directory of this archive for more details.
  *
- * $Id: mcfs_debug.h,v 1.8 2000/10/12 12:23:57 takemura Exp $
+ * $Id: mcfs_debug.h,v 1.1.2.2 2002/04/17 11:29:40 takemura Exp $
  */
 #define PS2MCFS_DEBUG
 #ifdef PS2MCFS_DEBUG
@@ -20,6 +20,7 @@ extern unsigned long ps2mcfs_debug;
 #define DBG_DEBUGHOOK	(1<< 4)
 #define DBG_READPAGE	(1<< 5)
 #define DBG_BLOCKRW	(1<< 6)
+#define DBG_LOCK	(1<< 7)
 #define DBG_LOG		(1<<31)
 #define DBG_LOG_LEVEL	KERN_CRIT
 /*

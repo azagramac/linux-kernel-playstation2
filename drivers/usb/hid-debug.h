@@ -1,8 +1,8 @@
 /*
- *  driver/usb/hid-debug.h
+ * $Id: hid-debug.h,v 1.3 2001/05/10 15:56:07 vojtech Exp $
  *
- *  (c) 1999 Andreas Gal <gal@cs.uni-magdeburg.de>
- *  (c) 1999 Vojtech Pavlik <vojtech@suse.cz>
+ *  (c) 1999 Andreas Gal		<gal@cs.uni-magdeburg.de>
+ *  (c) 2000-2001 Vojtech Pavlik	<vojtech@suse.cz>
  *
  *  Some debug stuff for the HID parser.
  *
@@ -67,19 +67,19 @@ static struct hid_usage_entry hid_usage_table[] = {
       {0, 0x45, "Vbrz"},
       {0, 0x46, "Vno"},
     {0, 0x80, "SystemControl"}, 
-      {0, 0x81, "System PowerDown"},
-      {0, 0x82, "System Sleep"},
-      {0, 0x83, "System WakeUp"},
-      {0, 0x84, "System ContextMenu"},
-      {0, 0x85, "System MainMenu"},
-      {0, 0x86, "System AppMenu"},
-      {0, 0x87, "System MenuHelp"},
-      {0, 0x88, "System MenuExit"},
-      {0, 0x89, "System MenuSelect"},
-      {0, 0x8a, "System MenuRight"},
-      {0, 0x8b, "System MenuLeft"},
-      {0, 0x8c, "System MenuUp"},
-      {0, 0x8d, "System MenuDown"},
+      {0, 0x81, "SystemPowerDown"},
+      {0, 0x82, "SystemSleep"},
+      {0, 0x83, "SystemWakeUp"},
+      {0, 0x84, "SystemContextMenu"},
+      {0, 0x85, "SystemMainMenu"},
+      {0, 0x86, "SystemAppMenu"},
+      {0, 0x87, "SystemMenuHelp"},
+      {0, 0x88, "SystemMenuExit"},
+      {0, 0x89, "SystemMenuSelect"},
+      {0, 0x8a, "SystemMenuRight"},
+      {0, 0x8b, "SystemMenuLeft"},
+      {0, 0x8c, "SystemMenuUp"},
+      {0, 0x8d, "SystemMenuDown"},
     {0, 0x90, "D-padUp"},
     {0, 0x91, "D-padDown"},
     {0, 0x92, "D-padRight"},
@@ -87,6 +87,7 @@ static struct hid_usage_entry hid_usage_table[] = {
   {  7, 0, "Keyboard" },
   {  8, 0, "LED" },
   {  9, 0, "Button" },
+  { 12, 0, "Hotkey" },
   { 13, 0, "Digitizers" },
     {0, 0x01, "Digitizer"},
     {0, 0x02, "Pen"},
@@ -104,6 +105,7 @@ static struct hid_usage_entry hid_usage_table[] = {
     {0, 0x35, "Tap"},
     {0, 0x39, "TabletFunctionKey"},
     {0, 0x3a, "ProgramChangeKey"},
+    {0, 0x3c, "Invert"},
     {0, 0x42, "TipSwitch"},
     {0, 0x43, "SecondaryTipSwitch"},
     {0, 0x44, "BarrelSwitch"},
@@ -194,16 +196,18 @@ static void hid_dump_field(struct hid_field *field, int n) {
 	printk(")\n");
 }
 
-void hid_dump_device(struct hid_device *device) {
+static void hid_dump_device(struct hid_device *device) {
 	struct hid_report_enum *report_enum;
 	struct hid_report *report;
 	struct list_head *list;
 	unsigned i,k;
 	static char *table[] = {"INPUT", "OUTPUT", "FEATURE"};
 	
-	printk("Application(");
-	resolv_usage(device->application);
-	printk(")\n");
+	for (i = 0; i < device->maxapplication; i++) {
+		printk("Application(");
+		resolv_usage(device->application[i]);
+		printk(")\n");
+	}
 
 	for (i = 0; i < HID_REPORT_TYPES; i++) {
 		report_enum = device->report_enum + i;
@@ -226,8 +230,8 @@ void hid_dump_device(struct hid_device *device) {
 	}
 }
 
-void hid_dump_input(struct hid_usage *usage, __s32 value) {
-	printk("hidd: input ");
+static void hid_dump_input(struct hid_usage *usage, __s32 value) {
+	printk("hid-debug: input ");
 	resolv_usage(usage->hid);
 	printk(" = %d\n", value);
 }

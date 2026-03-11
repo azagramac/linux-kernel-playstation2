@@ -2,8 +2,8 @@
  * sound/maui.c
  *
  * The low level driver for Turtle Beach Maui and Tropez.
- */
-/*
+ *
+ *
  * Copyright (C) by Hannu Savolainen 1993-1997
  *
  * OSS/Free for Linux is distributed under the GNU GENERAL PUBLIC LICENSE (GPL)
@@ -13,23 +13,28 @@
  *	Changes:
  *		Alan Cox		General clean up, use kernel IRQ 
  *					system
+ *		Christoph Hellwig	Adapted to module_init/module_exit
+ *		Bartlomiej Zolnierkiewicz
+ *					Added __init to download_code()
  *
  *	Status:
- *		Untested
+ *		Andrew J. Kroll		Tested 06/01/1999 with:
+ *					* OSWF.MOT File Version: 1.15
+ *					* OSWF.MOT File Dated: 09/12/94
+ *					* Older versions will cause problems.
  */
- 
+
 #include <linux/config.h>
 #include <linux/module.h>
-#include <asm/init.h>
+#include <linux/init.h>
 
 #define USE_SEQ_MACROS
 #define USE_SIMPLE_MACROS
 
 #include "sound_config.h"
-#include "soundmodule.h"
 #include "sound_firmware.h"
 
-#ifdef CONFIG_MAUI
+#include "mpu401.h"
 
 static int      maui_base = 0x330;
 
@@ -50,12 +55,7 @@ static int     *maui_osp;
 static int      (*orig_load_patch) (int dev, int format, const char *addr,
 			      int offs, int count, int pmgr_flag) = NULL;
 
-#ifdef HAVE_MAUI_BOOT
 #include "maui_boot.h"
-#else
-static unsigned char *maui_os = NULL;
-static int maui_osLen = 0;
-#endif
 
 static int maui_wait(int mask)
 {
@@ -66,19 +66,14 @@ static int maui_wait(int mask)
 	 */
 
 	for (i = 0; i < 100; i++)
-	{
 		if (inb(HOST_STAT_PORT) & mask)
-		{
 			return 1;
-		}
-	}
 
 	/*
 	 * Wait up to 15 seconds with sleeping
 	 */
 
-	for (i = 0; i < 150; i++)
-	{
+	for (i = 0; i < 150; i++) {
 		if (inb(HOST_STAT_PORT) & mask)
 			return 1;
 		current->state = TASK_INTERRUPTIBLE;
@@ -98,8 +93,7 @@ static int maui_read(void)
 
 static int maui_write(unsigned char data)
 {
-	if (maui_wait(STAT_TX_AVAIL))
-	{
+	if (maui_wait(STAT_TX_AVAIL)) {
 		outb((data), HOST_DATA_PORT);
 		return 1;
 	}
@@ -112,7 +106,7 @@ static void mauiintr(int irq, void *dev_id, struct pt_regs *dummy)
 	irq_ok = 1;
 }
 
-static int download_code(void)
+static int __init download_code(void)
 {
 	int i, lines = 0;
 	int eol_seen = 0, done = 0;
@@ -120,56 +114,45 @@ static int download_code(void)
 
 	printk(KERN_INFO "Code download (%d bytes): ", maui_osLen);
 
-	for (i = 0; i < maui_osLen; i++)
-	{
-		if (maui_os[i] != '\r')
-		{
-			if (!skip || (maui_os[i] == 'S' && (i == 0 || maui_os[i - 1] == '\n')))
-			{
+	for (i = 0; i < maui_osLen; i++) {
+		if (maui_os[i] != '\r') {
+			if (!skip || (maui_os[i] == 'S' && (i == 0 || maui_os[i - 1] == '\n'))) {
 				skip = 0;
 
 				if (maui_os[i] == '\n')
 					eol_seen = skip = 1;
-				else if (maui_os[i] == 'S')
-				{
+				else if (maui_os[i] == 'S') {
 					if (maui_os[i + 1] == '8')
 						done = 1;
 					if (!maui_write(0xF1))
 						goto failure;
 					if (!maui_write('S'))
 						goto failure;
-				}
-				else
-				{
+				} else {
 					if (!maui_write(maui_os[i]))
 						goto failure;
 				}
 
-				if (eol_seen)
-				{
+				if (eol_seen) {
 					int c = 0;
 					int n;
 
 					eol_seen = 0;
 
-					for (n = 0; n < 2; n++)
-					{
-						if (maui_wait(STAT_RX_AVAIL))
-						{
+					for (n = 0; n < 2; n++) {
+						if (maui_wait(STAT_RX_AVAIL)) {
 							c = inb(HOST_DATA_PORT);
 							break;
 						}
 					}
-					if (c != 0x80)
-					{
+					if (c != 0x80) {
 						printk("Download not acknowledged\n");
 						return 0;
 					}
 					else if (!(lines++ % 10))
 						printk(".");
 
-					if (done)
-					{
+					if (done) {
 						printk("\n");
 						printk(KERN_INFO "Download complete\n");
 						return 1;
@@ -185,15 +168,11 @@ failure:
 	return 0;
 }
 
-static int maui_init(int irq)
+static int __init maui_init(int irq)
 {
-#ifdef __SMP__
-	int i;
-#endif	
 	unsigned char bits;
 
-	switch (irq)
-	{
+	switch (irq) {
 		case 9:
 			bits = 0x00;
 			break;
@@ -218,11 +197,14 @@ static int maui_init(int irq)
 	outb((0x80), HOST_CTRL_PORT);	/* Leave reset */
 	outb((0xD0), HOST_CTRL_PORT);	/* Cause interrupt */
 
-#ifdef __SMP__
-	for (i = 0; i < 1000000 && !irq_ok; i++);
-
-	if (!irq_ok)
-		return 0;
+#ifdef CONFIG_SMP
+	{
+		int i;
+		for (i = 0; i < 1000000 && !irq_ok; i++)
+			;
+		if (!irq_ok)
+			return 0;
+	}
 #endif
 	outb((0x80), HOST_CTRL_PORT);	/* Leave reset */
 
@@ -237,8 +219,7 @@ static int maui_init(int irq)
 
 	maui_write(0xf0);
 	maui_write(1);
-	if (maui_read() != 0x80)
-	{
+	if (maui_read() != 0x80) {
 		maui_write(0xf0);
 		maui_write(1);
 		if (maui_read() != 0x80)
@@ -248,14 +229,11 @@ static int maui_init(int irq)
 	return 1;
 }
 
-static int maui_short_wait(int mask)
-{
+static int maui_short_wait(int mask) {
 	int i;
 
-	for (i = 0; i < 1000; i++)
-	{
-		if (inb(HOST_STAT_PORT) & mask)
-		{
+	for (i = 0; i < 1000; i++) {
+		if (inb(HOST_STAT_PORT) & mask) {
 			return 1;
 		}
 	}
@@ -278,8 +256,7 @@ static int maui_load_patch(int dev, int format, const char *addr,
 	{
 		  printk(KERN_WARNING "Maui: Unknown patch format\n");
 	}
-	if (count < hdr_size)
-	{
+	if (count < hdr_size) {
 /*		  printk("Maui error: Patch header too short\n");*/
 		  return -EINVAL;
 	}
@@ -293,16 +270,14 @@ static int maui_load_patch(int dev, int format, const char *addr,
 	if(copy_from_user(&((char *) &header)[offs], &(addr)[offs], hdr_size - offs))
 		return -EFAULT;
 
-	if (count < header.len)
-	{
+	if (count < header.len) {
 		  printk(KERN_ERR "Maui warning: Host command record too short (%d<%d)\n", count, (int) header.len);
 		  header.len = count;
 	}
 	left = header.len;
 	src_offs = 0;
 
-	for (i = 0; i < left; i++)
-	{
+	for (i = 0; i < left; i++) {
 		unsigned char   data;
 
 		if(get_user(*(unsigned char *) &data, (unsigned char *) &((addr)[hdr_size + i])))
@@ -314,8 +289,7 @@ static int maui_load_patch(int dev, int format, const char *addr,
 			return -EIO;
 	}
 
-	if ((i = maui_read()) != 0x80)
-	{
+	if ((i = maui_read()) != 0x80) {
 		if (i != -1)
 			printk("Maui: Error status %02x\n", i);
 		return -EIO;
@@ -323,7 +297,7 @@ static int maui_load_patch(int dev, int format, const char *addr,
 	return 0;
 }
 
-int probe_maui(struct address_info *hw_config)
+static int __init probe_maui(struct address_info *hw_config)
 {
 	int i;
 	int tmp1, tmp2, ret;
@@ -341,55 +315,46 @@ int probe_maui(struct address_info *hw_config)
 	 * Initialize the processor if necessary
 	 */
 
-	if (maui_osLen > 0)
-	{
+	if (maui_osLen > 0) {
 		if (!(inb(HOST_STAT_PORT) & STAT_TX_AVAIL) ||
 			!maui_write(0x9F) ||	/* Report firmware version */
 			!maui_short_wait(STAT_RX_AVAIL) ||
 			maui_read() == -1 || maui_read() == -1)
-			if (!maui_init(hw_config->irq))
-			{
+			if (!maui_init(hw_config->irq)) {
 				free_irq(hw_config->irq, NULL);
 				return 0;
 			}
 	}
-	if (!maui_write(0xCF))	/* Report hardware version */
-	{
+	if (!maui_write(0xCF))	/* Report hardware version */ {
 		printk(KERN_ERR "No WaveFront firmware detected (card uninitialized?)\n");
 		free_irq(hw_config->irq, NULL);
 		return 0;
 	}
-	if ((tmp1 = maui_read()) == -1 || (tmp2 = maui_read()) == -1)
-	{
+	if ((tmp1 = maui_read()) == -1 || (tmp2 = maui_read()) == -1) {
 		printk(KERN_ERR "No WaveFront firmware detected (card uninitialized?)\n");
 		free_irq(hw_config->irq, NULL);
 		return 0;
 	}
-	if (tmp1 == 0xff || tmp2 == 0xff)
-	{
+	if (tmp1 == 0xff || tmp2 == 0xff) {
 		free_irq(hw_config->irq, NULL);
 		return 0;
 	}
-	if (trace_init)
-		printk(KERN_DEBUG "WaveFront hardware version %d.%d\n", tmp1, tmp2);
+	printk(KERN_DEBUG "WaveFront hardware version %d.%d\n", tmp1, tmp2);
 
 	if (!maui_write(0x9F))	/* Report firmware version */
 		return 0;
 	if ((tmp1 = maui_read()) == -1 || (tmp2 = maui_read()) == -1)
 		return 0;
 
-	if (trace_init)
-		printk(KERN_DEBUG "WaveFront firmware version %d.%d\n", tmp1, tmp2);
+	printk(KERN_DEBUG "WaveFront firmware version %d.%d\n", tmp1, tmp2);
 
 	if (!maui_write(0x85))	/* Report free DRAM */
 		return 0;
 	tmp1 = 0;
-	for (i = 0; i < 4; i++)
-	{
+	for (i = 0; i < 4; i++) {
 		tmp1 |= maui_read() << (7 * i);
 	}
-	if (trace_init)
-		printk(KERN_DEBUG "Available DRAM %dk\n", tmp1 / 1024);
+	printk(KERN_DEBUG "Available DRAM %dk\n", tmp1 / 1024);
 
 	for (i = 0; i < 1000; i++)
 		if (probe_mpu401(hw_config))
@@ -403,7 +368,7 @@ int probe_maui(struct address_info *hw_config)
 	return ret;
 }
 
-void attach_maui(struct address_info *hw_config)
+static void __init attach_maui(struct address_info *hw_config)
 {
 	int this_dev;
 
@@ -411,10 +376,9 @@ void attach_maui(struct address_info *hw_config)
 
 	hw_config->irq *= -1;
 	hw_config->name = "Maui";
-	attach_mpu401(hw_config);
+	attach_mpu401(hw_config, THIS_MODULE);
 
-	if (hw_config->slots[1] != -1)	/* The MPU401 driver installed itself */
-	{
+	if (hw_config->slots[1] != -1)	/* The MPU401 driver installed itself */ {
 		struct synth_operations *synth;
 
 		this_dev = hw_config->slots[1];
@@ -427,17 +391,15 @@ void attach_maui(struct address_info *hw_config)
 		synth = midi_devs[this_dev]->converter;
 		synth->id = "MAUI";
 
-		if (synth != NULL)
-		{
+		if (synth != NULL) {
 			orig_load_patch = synth->load_patch;
 			synth->load_patch = &maui_load_patch;
-		}
-		else
+		} else
 			printk(KERN_ERR "Maui: Can't install patch loader\n");
 	}
 }
 
-void unload_maui(struct address_info *hw_config)
+static void __exit unload_maui(struct address_info *hw_config)
 {
 	int irq = hw_config->irq;
 	release_region(hw_config->io_base + 2, 6);
@@ -449,53 +411,67 @@ void unload_maui(struct address_info *hw_config)
 		free_irq(irq, NULL);
 }
 
-#ifdef MODULE
+static int fw_load = 0;
+
+static struct address_info cfg;
+
+static int __initdata io = -1;
+static int __initdata irq = -1;
 
 MODULE_PARM(io,"i");
 MODULE_PARM(irq,"i");
-
-EXPORT_NO_SYMBOLS;
-
-int io = -1;
-int irq = -1;
-
-static int fw_load = 0;
-
-struct address_info cfg;
 
 /*
  *	Install a Maui card. Needs mpu401 loaded already.
  */
 
-int init_module(void)
+static int __init init_maui(void)
 {
 	printk(KERN_INFO "Turtle beach Maui and Tropez driver, Copyright (C) by Hannu Savolainen 1993-1996\n");
-	if (io == -1 || irq == -1)
-	{
-		printk(KERN_INFO "maui: irq and io must be set.\n");
-		return -EINVAL;
-	}
+
 	cfg.io_base = io;
 	cfg.irq = irq;
 
-	if (maui_os == NULL)
-	{
+	if (cfg.io_base == -1 || cfg.irq == -1) {
+		printk(KERN_INFO "maui: irq and io must be set.\n");
+		return -EINVAL;
+	}
+
+	if (maui_os == NULL) {
 		fw_load = 1;
 		maui_osLen = mod_firmware_load("/etc/sound/oswf.mot", (char **) &maui_os);
 	}
 	if (probe_maui(&cfg) == 0)
 		return -ENODEV;
 	attach_maui(&cfg);
-	SOUND_LOCK;
+
 	return 0;
 }
 
-void cleanup_module(void)
+static void __exit cleanup_maui(void)
 {
 	if (fw_load && maui_os)
 		vfree(maui_os);
 	unload_maui(&cfg);
-	SOUND_LOCK_END;
 }
+
+module_init(init_maui);
+module_exit(cleanup_maui);
+
+#ifndef MODULE
+static int __init setup_maui(char *str)
+{
+        /* io, irq */
+	int ints[3];
+	
+	str = get_options(str, ARRAY_SIZE(ints), ints);
+	
+	io = ints[1];
+	irq = ints[2];
+
+	return 1;
+}
+
+__setup("maui=", setup_maui);
 #endif
-#endif
+MODULE_LICENSE("GPL");

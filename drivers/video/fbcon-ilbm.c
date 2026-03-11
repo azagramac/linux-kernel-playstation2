@@ -45,7 +45,7 @@ void fbcon_ilbm_bmove(struct display *p, int sy, int sx, int dy, int dx,
 		      int height, int width)
 {
     if (sx == 0 && dx == 0 && width == p->next_plane)
-	mymemmove(p->screen_base+dy*fontheight(p)*p->next_line,
+	fb_memmove(p->screen_base+dy*fontheight(p)*p->next_line,
 		  p->screen_base+sy*fontheight(p)*p->next_line,
 		  height*fontheight(p)*p->next_line);
     else {
@@ -56,7 +56,7 @@ void fbcon_ilbm_bmove(struct display *p, int sy, int sx, int dy, int dx,
 	    src = p->screen_base+sy*fontheight(p)*p->next_line+sx;
 	    dest = p->screen_base+dy*fontheight(p)*p->next_line+dx;
 	    for (i = p->var.bits_per_pixel*height*fontheight(p); i--;) {
-		mymemmove(dest, src, width);
+		fb_memmove(dest, src, width);
 		src += p->next_plane;
 		dest += p->next_plane;
 	    }
@@ -66,7 +66,7 @@ void fbcon_ilbm_bmove(struct display *p, int sy, int sx, int dy, int dx,
 	    for (i = p->var.bits_per_pixel*height*fontheight(p); i--;) {
 		src -= p->next_plane;
 		dest -= p->next_plane;
-		mymemmove(dest, src, width);
+		fb_memmove(dest, src, width);
 	    }
 	}
     }
@@ -86,9 +86,9 @@ void fbcon_ilbm_clear(struct vc_data *conp, struct display *p, int sy, int sx,
 	bg = bg0;
 	for (i = p->var.bits_per_pixel; i--; dest += p->next_plane) {
 	    if (bg & 1)
-		mymemset(dest, width);
+		fb_memset255(dest, width);
 	    else
-		mymemclear(dest, width);
+		fb_memclear(dest, width);
 	    bg >>= 1;
 	}
     }
@@ -154,12 +154,13 @@ void fbcon_ilbm_putcs(struct vc_data *conp, struct display *p,
     int fg0, bg0, fg, bg;
 
     dest0 = p->screen_base+yy*fontheight(p)*p->next_line+xx;
-    fg0 = attr_fgcol(p,*s);
-    bg0 = attr_bgcol(p,*s);
+    c1 = scr_readw(s);
+    fg0 = attr_fgcol(p, c1);
+    bg0 = attr_bgcol(p, c1);
 
     while (count--)
 	if (xx&3 || count < 3) {	/* Slow version */
-	    c1 = *s++ & p->charmask;
+	    c1 = scr_readw(s++) & p->charmask;
 	    dest = dest0++;
 	    xx++;
 
@@ -185,10 +186,10 @@ void fbcon_ilbm_putcs(struct vc_data *conp, struct display *p,
 		}
 	    }
 	} else {		/* Fast version */
-	    c1 = s[0] & p->charmask;
-	    c2 = s[1] & p->charmask;
-	    c3 = s[2] & p->charmask;
-	    c4 = s[3] & p->charmask;
+	    c1 = scr_readw(&s[0]) & p->charmask;
+	    c2 = scr_readw(&s[1]) & p->charmask;
+	    c3 = scr_readw(&s[2]) & p->charmask;
+	    c4 = scr_readw(&s[3]) & p->charmask;
 
 	    dest = dest0;
 	    cdat1 = p->fontdata+c1*fontheight(p);
@@ -259,12 +260,19 @@ void fbcon_ilbm_revc(struct display *p, int xx, int yy)
      */
 
 struct display_switch fbcon_ilbm = {
-    fbcon_ilbm_setup, fbcon_ilbm_bmove, fbcon_ilbm_clear, fbcon_ilbm_putc,
-    fbcon_ilbm_putcs, fbcon_ilbm_revc, NULL, NULL, NULL, FONTWIDTH(8)
+    setup:		fbcon_ilbm_setup,
+    bmove:		fbcon_ilbm_bmove,
+    clear:		fbcon_ilbm_clear,
+    putc:		fbcon_ilbm_putc,
+    putcs:		fbcon_ilbm_putcs,
+    revc:		fbcon_ilbm_revc,
+    fontwidthmask:	FONTWIDTH(8)
 };
 
 
 #ifdef MODULE
+MODULE_LICENSE("GPL");
+
 int init_module(void)
 {
     return 0;

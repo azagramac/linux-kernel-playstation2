@@ -7,7 +7,7 @@
  * Public License Version 2. See the file "COPYING" in the main
  * directory of this archive for more details.
  *
- * $Id: bootinfo.h,v 1.1.2.2 2001/08/28 07:19:16 takemura Exp $
+ * $Id: bootinfo.h,v 1.1.2.2 2002/04/09 06:08:04 takemura Exp $
  */
 
 #ifndef __ASM_PS2_BOOTINFO_H
@@ -44,6 +44,18 @@ struct ps2_bootinfo {
     __s32		size;
     __u32		sbios_base;
     __u32		maxmem;
+    __u32		stringsize;
+    char		*stringdata;
+    char		*ver_vm;
+    char		*ver_rb;
+    char		*ver_model;
+    char		*ver_ps1drv_rom;
+    char		*ver_ps1drv_hdd;
+    char		*ver_ps1drv_path;
+    char		*ver_dvd_id;
+    char		*ver_dvd_rom;
+    char		*ver_dvd_hdd;
+    char		*ver_dvd_path;
 };
 #define PS2_BOOTINFO_OLDSIZE	((int)(&((struct ps2_bootinfo*)0)->magic))
 

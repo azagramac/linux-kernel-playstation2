@@ -1,11 +1,10 @@
-/* $Id: scall_o32.S,v 1.4 1998/06/25 20:01:01 ralf Exp $
- *
+/*
  * This file is subject to the terms and conditions of the GNU General Public
  * License.  See the file "COPYING" in the main directory of this archive
  * for more details.
  *
- * Copyright (C) 1997, 1998 by Ralf Baechle
- * Copyright (C) 2000  Sony Computer Entertainment Inc.
+ * Copyright (C) 1997, 1998, 1999, 2000, 2001 by Ralf Baechle
+ * Copyright (C) 2001 MIPS Technologies, Inc.
  */
 #include <asm/asm.h>
 #include <linux/errno.h>
@@ -13,13 +12,12 @@
 #include <asm/mipsregs.h>
 #include <asm/regdef.h>
 #include <asm/stackframe.h>
+#include <asm/isadep.h>
+#include <asm/sysmips.h>
 #include <asm/unistd.h>
-#if defined (CONFIG_MIPS_TST_DEV) || defined (CONFIG_MIPS_TST_DEV_MODULE)
-#include <linux/tst_dev.h>
-#endif
 
 /* This duplicates the definition from <linux/sched.h> */
-#define PF_TRACESYS	0x00000020	/* tracing system calls */
+#define PT_TRACESYS	0x00000002	/* tracing system calls */
 
 /* This duplicates the definition from <asm/signal.h> */
 #define SIGILL		4		/* Illegal instruction (ANSI).  */
@@ -27,12 +25,12 @@
 /* Highest syscall used of any syscall flavour */
 #define MAX_SYSCALL_NO	__NR_Linux + __NR_Linux_syscalls
 
-#ifdef CONFIG_CONTEXT_R5900
-#define S_GREG	sq
-#define L_GREG	lq
+#ifdef CONFIG_CPU_R5900_CONTEXT
+#define S_GREG  sq
+#define L_GREG  lq
 #else
-#define S_GREG	sw
-#define L_GREG	lw
+#define S_GREG  sw
+#define L_GREG  lw
 #endif
 
 	.align  5
@@ -60,8 +58,9 @@ NESTED(handle_sys, PT_SIZE, sp)
 	bgez	t0, stackargs
 
 stack_done:
-	lw	t0, TASK_FLAGS($28)	# syscall tracing enabled?
-	andi	t0, PF_TRACESYS
+        S_GREG	a3, PT_R26(sp)          # save for syscall restart
+	lw	t0, TASK_PTRACE($28)	# syscall tracing enabled?
+	andi	t0, PT_TRACESYS
 	bnez	t0, trace_a_syscall
 
 	jalr	t2			# Do The Real Thing (TM)
@@ -76,38 +75,34 @@ stack_done:
 1:	S_GREG	v0, PT_R2(sp)		# result
 
 EXPORT(o32_ret_from_sys_call)
-	lw	t0,bh_mask
-	lw	t1,bh_active		# unused delay slot
-	and	t0,t1
-	bnez	t0,o32_handle_bottom_half
+	mfc0	t0, CP0_STATUS		# need_resched and signals atomic test
+	ori	t0, t0, 1
+	xori	t0, t0, 1
+	MTC0_asm(t0, CP0_STATUS)
 
-9:	lw	t0,PT_STATUS(sp)	# returning to kernel mode?
-	andi	t1, t0, 0x10
 	lw	t2, TASK_NEED_RESCHED($28)
-	beqz	t1, o32_return		# -> yes
 	bnez	t2, o32_reschedule
 	lw	v0, TASK_SIGPENDING($28)
-	move	a0, zero
-	beqz	v0, o32_return
-	MOVE	(a1, sp)
-	SAVE_STATIC
-	jal	do_signal
-
-o32_return:
+	bnez	v0, signal_return
+restore_all:
 	RESTORE_SOME
-	RESTORE_SP
-#if defined (CONFIG_MIPS_TST_DEV) || defined (CONFIG_MIPS_TST_DEV_MODULE)
-        li k1, _TST_ACCESS_MAGIC
-#endif
-	.set	mips3
-	eret
-	.set	mips0
+	RESTORE_SP_AND_RET
 
-o32_handle_bottom_half:
-	jal	do_bottom_half
-	b	9b
-o32_reschedule:
+/* Put this behind restore_all for the sake of the branch prediction.  */
+signal_return:
+	.type	signal_return, @function
+
+	mfc0	t0, CP0_STATUS
+	ori	t0, t0, 1
+	MTC0_asm(t0, CP0_STATUS)
+
 	SAVE_STATIC
+	move	a0, zero
+	move	a1, sp
+	jal	do_signal
+	b	restore_all
+
+o32_reschedule:
 	jal	schedule
 	b	o32_ret_from_sys_call
 
@@ -115,22 +110,16 @@ o32_reschedule:
 
 trace_a_syscall:
 	SAVE_STATIC
-	S_GREG	v0, PT_R2(sp)
+	S_GREG	t2, PT_R1(sp)
 	jal	syscall_trace
-	L_GREG	v0, PT_R2(sp)
-
-	sltiu	t0, v0, MAX_SYSCALL_NO + 1 # check syscall number
-	beqz	t0, 2f
-	sll	t0, v0, 2
-	lw	t2, sys_call_table(t0)	# syscall routine
-	beqz	t2, 2f;
+	L_GREG	t2, PT_R1(sp)
 
 	L_GREG	a0, PT_R4(sp)		# Restore argument registers
 	L_GREG	a1, PT_R5(sp)
 	L_GREG	a2, PT_R6(sp)
 	L_GREG	a3, PT_R7(sp)
 	jalr	t2
-3:
+
 	li	t0, -EMAXERRNO - 1	# error?
 	sltu	t0, t0, v0
 	S_GREG	t0, PT_R7(sp)		# set error flag
@@ -142,10 +131,6 @@ trace_a_syscall:
 
 	jal	syscall_trace
 	j	ret_from_sys_call
-
-2:
-	li	v0, -ENOSYS		# illegal syscall
-	b	3b
 
 /* ------------------------------------------------------------------------ */
 
@@ -170,7 +155,14 @@ stackargs:
 	jr	t1
 
 	/* Ok, copy the args from the luser stack to the kernel stack */
-	.set	noreorder
+	/*
+	 * I know Ralf doesn't like nops but this avoids code
+	 * duplication for R3000 targets (and this is the
+	 * only place where ".set reorder" doesn't help).
+	 * Harald.
+	 */
+	.set    push
+	.set    noreorder
 1:	lw	t1, 20(t0)		# argument #6 from usp
 	nop
 	sw	t1, 20(sp)
@@ -179,7 +171,7 @@ stackargs:
 	nop
 	sw	t1, 16(sp)
 	nop
-	.set	reorder
+	.set	pop
 
 3:	j	stack_done		# go back
 
@@ -190,6 +182,7 @@ stackargs:
 
 	/*
 	 * The stackpointer for a call with more than 4 arguments is bad.
+	 * We probably should handle this case a bit more drastic.
 	 */
 bad_stack:
 	negu	v0				# error
@@ -208,3 +201,156 @@ illegal_syscall:
 	li	t0, 1				# set error flag
 	S_GREG	t0, PT_R7(sp)
 	j	ret_from_sys_call
+	END(handle_sys)
+
+	LEAF(mips_atomic_set)
+	andi	v0, a1, 3			# must be word aligned
+	bnez	v0, bad_alignment
+
+	lw	v1, THREAD_CURDS($28)		# in legal address range?
+	addiu	a0, a1, 4
+	or	a0, a0, a1
+	and	a0, a0, v1
+	bltz	a0, bad_address
+
+#ifdef CONFIG_CPU_HAS_LLSC
+	/* Ok, this is the ll/sc case.  World is sane :-)  */
+1:	ll	v0, (a1)
+	move	a0, a2
+2:	sc	a0, (a1)
+	beqz	a0, 1b
+
+	.section __ex_table,"a"
+	PTR	1b, bad_stack
+	PTR	2b, bad_stack
+	.previous
+#else
+	sw	a1, 16(sp)
+	sw	a2, 20(sp)
+
+	move	a0, sp
+	move	a2, a1
+	li	a1, 1
+	jal	do_page_fault
+
+	lw	a1, 16(sp)
+	lw	a2, 20(sp)
+
+	/*
+	 * At this point the page should be readable and writable unless
+	 * there was no more memory available.
+	 */
+	CLI
+1:	lw	v0, (a1)
+2:	sw	a2, (a1)
+	STI
+
+	.section __ex_table,"a"
+	PTR	1b, no_mem
+	PTR	2b, no_mem
+	.previous
+#endif
+
+	S_GREG	v0, PT_R2(sp)		# result
+1:
+
+	/* Success, so skip usual error handling garbage.  */
+	lw	t0, TASK_PTRACE($28)	# syscall tracing enabled?
+	andi	t0, PT_TRACESYS
+	bnez	t0, 1f
+	b	o32_ret_from_sys_call
+
+1:	SAVE_STATIC
+	jal	syscall_trace
+	li	a3, 0			# success
+	j	ret_from_sys_call
+
+no_mem:	li	v0, -ENOMEM
+	jr	ra
+
+bad_address:
+	li	v0, -EFAULT
+	jr	ra
+
+bad_alignment:
+	li	v0, -EINVAL
+	jr	ra
+	END(mips_atomic_set)	
+
+	LEAF(mips_atomic_compare_and_set)
+	andi	v0, a1, 3			# must be word aligned
+	bnez	v0, bad_alignment
+
+	lw	v1, THREAD_CURDS($28)		# in legal address range?
+	addiu	a0, a1, 4
+	or	a0, a0, a1
+	and	a0, a0, v1
+	bltz	a0, bad_address
+
+#ifdef CONFIG_CPU_HAS_LLSC
+	/* Ok, this is the ll/sc case.  World is sane :-)  */
+1:	ll	a0, (a1)
+	move	v0, zero
+	bne	a0, a2, 3f
+	move	v0, a3
+2:	sc	v0, (a1)
+	beqz	v0, 1b
+3:
+	.section __ex_table,"a"
+	PTR	1b, bad_stack
+	PTR	2b, bad_stack
+	.previous
+#else
+	sw	a1, 16(sp)
+	sw	a2, 20(sp)
+	sw	a3, 24(sp)
+
+	move	a0, sp
+	move	a2, a1
+	li	a1, 1
+	jal	do_page_fault
+
+	lw	a1, 16(sp)
+	lw	a2, 20(sp)
+	lw	a3, 24(sp)
+
+	/*
+	 * At this point the page should be readable and writable unless
+	 * there was no more memory available.
+	 */
+	CLI
+1:	lw	v0, (a1)
+	move	v0, zero
+	bne	v0, a2, 3f
+2:	sw	a3, (a1)
+	li	v0, 1
+3:
+	STI
+
+	.section __ex_table,"a"
+	PTR	1b, no_mem
+	PTR	2b, no_mem
+	.previous
+#endif
+
+	sw	v0, PT_R2(sp)		# result
+1:
+
+	/* Success, so skip usual error handling garbage.  */
+	lw	t0, TASK_PTRACE($28)	# syscall tracing enabled?
+	andi	t0, PT_TRACESYS
+	bnez	t0, 1f
+	b	o32_ret_from_sys_call
+
+1:	SAVE_STATIC
+	jal	syscall_trace
+	li	a3, 0			# success
+	j	ret_from_sys_call
+
+	END(mips_atomic_compare_and_set)
+
+	LEAF(sys_sysmips)
+	beq	a0, MIPS_ATOMIC_SET, mips_atomic_set
+	beq	a0, MIPS_ATOMIC_COMPARE_AND_SWAP, mips_atomic_compare_and_set
+	j	_sys_sysmips
+	END(sys_sysmips)

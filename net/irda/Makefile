@@ -7,83 +7,37 @@
 #
 # Note 2! The CFLAGS definition is now in the main makefile...
 
-ALL_SUB_DIRS := irlan ircomm irlpt compressors
-SUB_DIRS :=
-MOD_SUB_DIRS :=
-
 O_TARGET := irda.o
-O_OBJS	 := irmod.o iriap.o iriap_event.o irlmp.o irlmp_event.o irlmp_frame.o \
+
+export-objs := irsyms.o
+
+obj-y	 := iriap.o iriap_event.o irlmp.o irlmp_event.o irlmp_frame.o \
             irlap.o irlap_event.o irlap_frame.o timer.o qos.o irqueue.o \
-            irttp.o irda_device.o irias_object.o crc.o wrapper.o af_irda.o
-MOD_LIST_NAME := IRDA_MODULES
-M_OBJS   := $(O_TARGET)
+            irttp.o irda_device.o irias_object.o crc.o wrapper.o af_irda.o \
+	    discovery.o parameters.o irsyms.o
 
-ifeq ($(CONFIG_IRDA_COMPRESSION),y)
-O_OBJS += irlap_comp.o
+ifeq ($(CONFIG_IRDA),m)
+obj-m   := $(O_TARGET)
 endif
 
-ifeq ($(CONFIG_PROC_FS),y)
-O_OBJS += irproc.o
-endif
+obj-$(CONFIG_PROC_FS) += irproc.o
+obj-$(CONFIG_SYSCTL) += irsysctl.o
+obj-$(CONFIG_IRLAN) += irlan/irlan.o
 
-ifeq ($(CONFIG_SYSCTL),y)
-O_OBJS += irsysctl.o
-endif
+subdir-$(CONFIG_IRLAN) += irlan
+subdir-$(CONFIG_IRNET) += irnet
+subdir-$(CONFIG_IRCOMM) += ircomm
 
 ifeq ($(CONFIG_IRLAN),y)
-SUB_DIRS += irlan
-O_OBJS += irlan/irlan.o
-else
-  ifeq ($(CONFIG_IRLAN),m)
-  MOD_SUB_DIRS += irlan
-  endif
+obj-y += irlan/irlan.o
 endif
 
-ifeq ($(CONFIG_IRLPT),y)
-SUB_DIRS += irlpt
-O_OBJS += irlpt/irlpt.o
-else
-  ifeq ($(CONFIG_IRLPT),m)
-  MOD_IN_SUB_DIRS += irlpt
-  endif
-endif
-
-ifeq ($(CONFIG_IROBEX),y)
-SUB_DIRS += irobex
-O_OBJS += irobex/irobex.o
-else
-  ifeq ($(CONFIG_IROBEX),m)
-  MOD_SUB_DIRS += irobex
-  endif
-endif
-
-ifeq ($(CONFIG_IRDA_COMPRESSION),y)
-SUB_DIRS += compressors
-MOD_IN_SUB_DIRS += compressors
-endif
-
-ifeq ($(CONFIG_IRDA_DEFLATE),y)
-O_OBJS += compressors/irda_deflate.o
-else
-  ifeq ($(CONFIG_IRDA_DEFLATE),m)
-  MOD_TO_LIST += irda_deflate.o
-  endif
+ifeq ($(CONFIG_IRNET),y)
+obj-y += irnet/irnet.o
 endif
 
 ifeq ($(CONFIG_IRCOMM),y)
-SUB_DIRS += ircomm
-O_OBJS += ircomm/ircomm_n_vtd.o
-else
-  ifeq ($(CONFIG_IRCOMM),m)
-  MOD_SUB_DIRS += ircomm
-  endif
+obj-y += ircomm/ircomm_and_tty.o
 endif
 
 include $(TOPDIR)/Rules.make
-
-tar:
-		tar -cvf /dev/f1 .
-
-
-
-

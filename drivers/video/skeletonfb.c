@@ -4,7 +4,7 @@
  *  Created 28 Dec 1997 by Geert Uytterhoeven
  *
  * This file is subject to the terms and conditions of the GNU General Public
- * License.  See the file README.legal in the main directory of this archive
+ * License.  See the file COPYING in the main directory of this archive
  * for more details.
  */
 
@@ -14,7 +14,7 @@
 #include <linux/string.h>
 #include <linux/mm.h>
 #include <linux/tty.h>
-#include <linux/malloc.h>
+#include <linux/slab.h>
 #include <linux/delay.h>
 #include <linux/fb.h>
 #include <linux/init.h>
@@ -73,6 +73,8 @@ static struct fb_var_screeninfo default_var;
 static int currcon = 0;
 static int inverse = 0;
 
+int xxxfb_init(void);
+int xxxfb_setup(char*);
 
 /* ------------------- chipset specific functions -------------------------- */
 
@@ -240,12 +242,11 @@ static int xxx_blank(int blank_mode, const struct fb_info *info)
     return 0;
 }
 
-static void xxx_set_dispsw(const void *par, struct display *disp,
-			   struct fb_info_gen *info)
+static void xxx_set_disp(const void *par, struct display *disp,
+			 struct fb_info_gen *info)
 {
-    unsigned long flags;
-
     /*
+     *  Fill in a pointer with the virtual address of the mapped frame buffer.
      *  Fill in a pointer to appropriate low level text console operations (and
      *  optionally a pointer to help data) for the video mode `par' of your
      *  video hardware. These can be generic software routines, or hardware
@@ -253,7 +254,7 @@ static void xxx_set_dispsw(const void *par, struct display *disp,
      *  If you don't have any appropriate operations, you must fill in a
      *  pointer to dummy operations, and there will be no text output.
      */
-    save_flags(flags); cli();
+    disp->screen_base = virtual_frame_buffer_address;
 #ifdef FBCON_HAS_CFB8
     if (is_cfb8) {
 	disp->dispsw = fbcon_cfb8;
@@ -278,7 +279,6 @@ static void xxx_set_dispsw(const void *par, struct display *disp,
     } else
 #endif
 	disp->dispsw = &fbcon_dummy;
-    restore_flags(flags);
 }
 
 
@@ -287,7 +287,8 @@ static void xxx_set_dispsw(const void *par, struct display *disp,
 
 struct fbgen_hwswitch xxx_switch = {
     xxx_detect, xxx_encode_fix, xxx_decode_var, xxx_encode_var, xxx_get_par,
-    xxx_set_par, xxx_getcolreg, xxx_setcolreg, xxx_blank, xxx_dispsw
+    xxx_set_par, xxx_getcolreg, xxx_setcolreg, xxx_pan_display, xxx_blank,
+    xxx_set_disp
 };
 
 
@@ -299,7 +300,7 @@ struct fbgen_hwswitch xxx_switch = {
      *  Initialization
      */
 
-__initfunc(void xxxfb_init(void))
+int __init xxxfb_init(void)
 {
     fb_info.gen.fbhw = &xxx_switch;
     fb_info.gen.fbhw->detect();
@@ -318,12 +319,13 @@ __initfunc(void xxxfb_init(void))
     fbgen_set_disp(-1, &fb_info.gen);
     fbgen_install_cmap(0, &fb_info.gen);
     if (register_framebuffer(&fb_info.gen.info) < 0)
-	return;
-    printk("fb%d: %s frame buffer device\n", GET_FB_IDX(fb_info.gen.info.node),
+	return -EINVAL;
+    printk(KERN_INFO "fb%d: %s frame buffer device\n", GET_FB_IDX(fb_info.gen.info.node),
 	   fb_info.gen.info.modename);
 
     /* uncomment this if your driver cannot be unloaded */
     /* MOD_INC_USE_COUNT; */
+    return 0;
 }
 
 
@@ -347,7 +349,7 @@ void xxxfb_cleanup(struct fb_info *info)
      *  Setup
      */
 
-__initfunc(void xxxfb_setup(char *options, int *ints))
+int __init xxxfb_setup(char *options)
 {
     /* Parse user speficied options (`video=xxxfb:') */
 }
@@ -360,16 +362,15 @@ __initfunc(void xxxfb_setup(char *options, int *ints))
      *  Frame buffer operations
      */
 
+/* If all you need is that - just don't define ->fb_open */
 static int xxxfb_open(const struct fb_info *info, int user)
 {
-    /* Nothing, only a usage count for the moment */
-    MOD_INC_USE_COUNT;
     return 0;
 }
 
+/* If all you need is that - just don't define ->fb_release */
 static int xxxfb_release(const struct fb_info *info, int user)
 {
-    MOD_DEC_USE_COUNT;
     return 0;
 }
 
@@ -380,8 +381,16 @@ static int xxxfb_release(const struct fb_info *info, int user)
      */
 
 static struct fb_ops xxxfb_ops = {
-    xxxfb_open, xxxfb_release, fbgen_get_fix, fbgen_get_var, fbgen_set_var,
-    fbgen_get_cmap, fbgen_set_cmap, fbgen_pan_display, fbgen_ioctl
+	owner:		THIS_MODULE,
+	fb_open:	xxxfb_open,    /* only if you need it to do something */
+	fb_release:	xxxfb_release, /* only if you need it to do something */
+	fb_get_fix:	fbgen_get_fix,
+	fb_get_var:	fbgen_get_var,
+	fb_set_var:	fbgen_set_var,
+	fb_get_cmap:	fbgen_get_cmap,
+	fb_set_cmap:	fbgen_set_cmap,
+	fb_pan_display:	fbgen_pan_display,
+	fb_ioctl:	xxxfb_ioctl,   /* optional */
 };
 
 
@@ -393,10 +402,10 @@ static struct fb_ops xxxfb_ops = {
      */
 
 #ifdef MODULE
+MODULE_LICENSE("GPL");
 int init_module(void)
 {
-    xxxfb_init();
-    return 0;
+    return xxxfb_init();
 }
 
 void cleanup_module(void)

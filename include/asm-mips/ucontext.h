@@ -1,8 +1,15 @@
-#ifndef __ASM_MIPS_UCONTEXT_H
-#define __ASM_MIPS_UCONTEXT_H
-
-/* from bits/sigset.h of glibc 2.2 */
-#define _LIBC_SIGSET_NWORDS (1024 / (8 * sizeof (unsigned long int)))
+/* $Id: ucontext.h,v 1.2 1999/09/27 16:01:40 ralf Exp $
+ *
+ * This file is subject to the terms and conditions of the GNU General Public
+ * License.  See the file "COPYING" in the main directory of this archive
+ * for more details.
+ *
+ * Low level exception handling
+ *
+ * Copyright (C) 1998, 1999 by Ralf Baechle
+ */
+#ifndef _ASM_UCONTEXT_H
+#define _ASM_UCONTEXT_H
 
 struct ucontext {
 	unsigned long	  uc_flags;
@@ -10,7 +17,6 @@ struct ucontext {
 	stack_t		  uc_stack;
 	struct sigcontext uc_mcontext;
 	sigset_t	  uc_sigmask;	/* mask last for extensibility */
-	unsigned long	  pad[_LIBC_SIGSET_NWORDS - _NSIG_WORDS];
 };
 
-#endif /* __ASM_MIPS_UCONTEXT_H */
+#endif /* _ASM_UCONTEXT_H */

@@ -42,7 +42,7 @@
  */
 
 /*
- *  ==FILEVERSION 990114==
+ *  ==FILEVERSION 990806==
  *
  *  NOTE TO MAINTAINERS:
  *   If you modify this file at all, please set the above date.
@@ -64,13 +64,7 @@
 #define NP_IPV6	3		/* Internet Protocol */
 #define NUM_NP	4		/* Number of NPs. */
 
-/*
- *  large OBUFSIZE is needed to get faster transport rate if lower layer
- * has ability to transport packet at a rate of 10Mbps.
- *  4KB buffer is enough to put PPP_MTU size packet once to lower layer
- * from PPP layer.
- */
-#define OBUFSIZE	4096	/* # chars of output buffering */
+#define OBUFSIZE	256	/* # chars of output buffering */
 
 /*
  * Structure describing each ppp unit.
@@ -95,6 +89,7 @@ struct ppp {
 	__u8		escape;		/* 0x20 if prev char was PPP_ESC */
 	__u8		toss;		/* toss this frame		*/
 	volatile __u8	tty_pushing;	/* internal state flag		*/
+	volatile __u8	woke_up;	/* internal state flag		*/
 	__u32		xmit_async_map[8]; /* 1 bit means that given control 
 					   character is quoted on output*/
 	__u32		recv_async_map; /* 1 bit means that given control 
@@ -114,7 +109,7 @@ struct ppp {
 	__u16		rfcs;		/* FCS so far of rpkt		*/
 
 	/* Queues for select() functionality */
-	struct wait_queue *read_wait;	/* queue for reading processes	*/
+	wait_queue_head_t read_wait;	/* queue for reading processes	*/
 
 	/* info for detecting idle channels */
 	unsigned long	last_xmit;	/* time of last transmission	*/
@@ -131,10 +126,13 @@ struct ppp {
 
 	enum	NPmode sc_npmode[NUM_NP]; /* what to do with each NP */
 	int	 sc_xfer;		/* PID of reserved PPP table */
-	char	name[8];		/* space for unit name */
-	struct device	dev;		/* net device structure */
-	struct enet_statistics estats;	/* more detailed stats */
+	char	name[16];		/* space for unit name */
+	struct net_device	dev;		/* net device structure */
+	struct net_device_stats estats;	/* more detailed stats */
 
 	/* tty output buffer */
 	unsigned char	obuf[OBUFSIZE];	/* buffer for characters to send */
 };
+
+#define PPP_MAGIC	0x5002
+#define PPP_VERSION	"2.3.7"

@@ -5,7 +5,7 @@
  * Public License Version 2. See the file "COPYING" in the main
  * directory of this archive for more details.
  *
- * $Id: debuglog.h,v 1.1 2000/09/25 12:22:34 takemura Exp $
+ * $Id: debuglog.h,v 1.1.2.2 2002/04/16 06:13:54 takemura Exp $
  */
 #ifndef PS2DEBUGLOG_H
 #define PS2DEBUGLOG_H

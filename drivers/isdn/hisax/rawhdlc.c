@@ -1,9 +1,13 @@
-/* $Id: rawhdlc.c,v 1.2 1998/02/09 10:53:51 keil Exp $
-
- * rawhdlc.c     support routines for cards that don't support HDLC
+/* $Id: rawhdlc.c,v 1.1.4.1 2001/11/20 14:19:36 kai Exp $
  *
- * Author     Karsten Keil (keil@temic-ech.spacenet.de)
- *            Brent Baccala <baccala@FreeSoft.org>
+ * support routines for cards that don't support HDLC
+ *
+ * Author     Brent Baccala
+ * Copyright  by Karsten Keil <keil@isdn4linux.de>
+ *            by Brent Baccala <baccala@FreeSoft.org>
+ *
+ * This software may be used and distributed according to the terms
+ * of the GNU General Public License, incorporated herein by reference.
  *
  *
  * Some passive ISDN cards, such as the Traverse NETJet and the AMD 7930,

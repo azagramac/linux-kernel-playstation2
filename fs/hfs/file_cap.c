@@ -2,7 +2,7 @@
  * linux/fs/hfs/file_cap.c
  *
  * Copyright (C) 1995-1997  Paul H. Hargrove
- * This file may be distributed under the terms of the GNU Public License.
+ * This file may be distributed under the terms of the GNU General Public License.
  *
  * This file contains the file_ops and inode_ops for the metadata
  * files under the CAP representation.
@@ -26,13 +26,12 @@
 #include <linux/hfs_fs.h>
 
 /*================ Forward declarations ================*/
-
+static loff_t      cap_info_llseek(struct file *, loff_t,
+                                   int);
 static hfs_rwret_t cap_info_read(struct file *, char *,
 				 hfs_rwarg_t, loff_t *);
 static hfs_rwret_t cap_info_write(struct file *, const char *,
 				  hfs_rwarg_t, loff_t *);
-static void cap_info_truncate(struct inode *);
-
 /*================ Function-like macros ================*/
 
 /*
@@ -46,45 +45,15 @@ static void cap_info_truncate(struct inode *);
 
 /*================ Global variables ================*/
 
-static struct file_operations hfs_cap_info_operations = {
-	NULL,			/* lseek - default */
-	cap_info_read,		/* read */
-	cap_info_write,		/* write */
-	NULL,			/* readdir - bad */
-	NULL,			/* select - default */
-	NULL,			/* ioctl - default */
-	NULL,			/* mmap - not yet */
-	NULL,			/* no special open code */
-	NULL,			/* flush */
-	NULL,			/* no special release code */
-	file_fsync,		/* fsync - default */
-	NULL,			/* fasync - default */
-	NULL,			/* check_media_change - none */
-	NULL,			/* revalidate - none */
-	NULL			/* lock - none */
+struct file_operations hfs_cap_info_operations = {
+	llseek:		cap_info_llseek,
+	read:		cap_info_read,
+	write:		cap_info_write,
+	fsync:		file_fsync,
 };
 
 struct inode_operations hfs_cap_info_inode_operations = {
-	&hfs_cap_info_operations,	/* default file operations */
-	NULL,				/* create */
-	NULL,				/* lookup */
-	NULL,				/* link */
-	NULL,				/* unlink */
-	NULL,				/* symlink */
-	NULL,				/* mkdir */
-	NULL,				/* rmdir */
-	NULL,				/* mknod */
-	NULL,				/* rename */
-	NULL,				/* readlink */
-	NULL,				/* follow_link */
-	NULL,				/* readpage */
-	NULL,				/* writepage */
-	NULL,				/* bmap - none */
-	cap_info_truncate,		/* truncate */
-	NULL,				/* permission */
-	NULL,				/* smap */
-	NULL,				/* updatepage */
-	NULL				/* revalidata */
+	setattr:	hfs_notify_change_cap,
 };
 
 /*================ File-local functions ================*/
@@ -116,6 +85,29 @@ static void cap_build_meta(struct hfs_cap_info *meta,
 	hfs_put_nl(hfs_m_to_htime(entry->create_date), meta->fi_ctime);
 	hfs_put_nl(hfs_m_to_htime(entry->modify_date), meta->fi_mtime);
 	hfs_put_nl(CURRENT_TIME,                       meta->fi_utime);
+}
+
+static loff_t cap_info_llseek(struct file *file, loff_t offset, int origin)
+{
+	long long retval;
+
+	switch (origin) {
+		case 2:
+			offset += file->f_dentry->d_inode->i_size;
+			break;
+		case 1:
+			offset += file->f_pos;
+	}
+	retval = -EINVAL;
+	if (offset>=0 && offset<=HFS_FORK_MAX) {
+		if (offset != file->f_pos) {
+			file->f_pos = offset;
+			file->f_reada = 0;
+			file->f_version = ++event;
+		}
+		retval = offset;
+	}
+	return retval;
 }
 
 /*
@@ -283,18 +275,4 @@ static hfs_rwret_t cap_info_write(struct file *filp, const char *buf,
 	inode->i_mtime = inode->i_ctime = CURRENT_TIME;
 	mark_inode_dirty(inode);
 	return count;
-}
-
-/*
- * cap_info_truncate()
- *
- * This is the truncate field in the inode_operations structure for
- * CAP metadata files.
- */
-static void cap_info_truncate(struct inode *inode)
-{
-	if (inode->i_size > HFS_FORK_MAX) {
-		inode->i_size = HFS_FORK_MAX;
-		mark_inode_dirty(inode);
-	}
 }

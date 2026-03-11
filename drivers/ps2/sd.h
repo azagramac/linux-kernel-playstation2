@@ -7,7 +7,7 @@
  * Public License Version 2. See the file "COPYING" in the main
  * directory of this archive for more details.
  *
- * $Id: sd.h,v 1.20.2.2 2001/09/19 10:08:23 takemura Exp $
+ * $Id: sd.h,v 1.1.2.8 2002/11/21 09:44:21 takemura Exp $
  */
 
 #ifndef PS2SD_H
@@ -18,7 +18,7 @@
 /*
  * macro defines
  */
-#define PS2SD_DEBUG
+//#define PS2SD_DEBUG
 #ifdef PS2SD_DEBUG
 
 #define DBG_VERBOSE	(1<< 0)
@@ -32,7 +32,9 @@
 #define DBG_TRACE	(1<< 8)
 #define DBG_RPC		(1<< 9)
 #define DBG_RPCSVC	(1<<10)
+#define DBG_COMMAND	(1<<11)
 
+#define DBG_FLUSHONSTOP	(1<<30)
 #define DBG_THROUGH	(1<<31)
 
 #define DBG_LOG_LEVEL	KERN_CRIT
@@ -59,6 +61,7 @@
 	} while (0)
 #else
 #define DPRINT(mask, fmt, args...) do {} while (0)
+#define DPRINTK(mask, fmt, args...) do {} while (0)
 #endif
 
 #define TRACE(fmt, args...) DPRINT(DBG_TRACE, fmt, ## args)
@@ -78,6 +81,14 @@ struct ps2sd_module_context {
 				   transfer DMA status */
 	struct ps2sd_unit_context *lock_owner;
 	void *iopzero;
+	spinlock_t spinlock;
+
+#ifdef PS2SD_USE_THREAD
+	pid_t thread_id;
+	volatile int intr_status;
+	struct semaphore intr_sem;
+	struct completion ack_comp;
+#endif
 };
 
 struct ps2sd_mixer_context;
@@ -100,6 +111,7 @@ struct ps2sd_mixer_context {
 	int modified;
 	long devmask;
 	struct ps2sd_mixer_channel *channels[SOUND_MIXER_NRDEVICES];
+	spinlock_t spinlock;
 };
 #endif
 
@@ -113,6 +125,8 @@ struct ps2sd_sample {
 	short l, r;
 };
 
+struct ps2iopmem_list;
+
 struct ps2sd_unit_context {
 	unsigned int init;
 	int dsp;
@@ -120,13 +134,16 @@ struct ps2sd_unit_context {
 	int init_flags;
 #define PS2SD_UNIT_OPENED	(1<<0)
 #define PS2SD_UNIT_INT512	(1<<1)
-#define PS2SD_UNIT_MEMIN32	(1<<2)
-#define PS2SD_UNIT_EXCLUSIVE	(1<<3)
+#define PS2SD_UNIT_EXCLUSIVE	(1<<2)
+#define PS2SD_UNIT_COMMANDMODE	(1<<3)
+#define PS2SD_UNIT_NOPCM	(1<<5)
+
 	int core;
 	int dmach;
-	struct wait_queue *waitq;
+	wait_queue_head_t write_wq;
+	wait_queue_head_t dmastat_wq;
 	spinlock_t spinlock;
-	int dmastat;
+	volatile int dmastat;
 	int total_output_bytes;
 	ps2sif_lock_queue_t lockq;
         struct timer_list timer;
@@ -147,12 +164,14 @@ struct ps2sd_unit_context {
 
 	/* main memory->IOP DMA stuff */
 	int dmabufsize;
-	int dmabufcount;
-	int dmabufhead;
-	int dmabuftail;
+	volatile int dmabufcount;
+	volatile int dmabufhead;
+	volatile int dmabuftail;
 	int dmabufunderflow;
 	unsigned char *dmabuf;
 	int phaseerr;
+	int prevdmaintr; 
+	int prevdmaintrvalid; 
 
 	/* format */
 	int format;
@@ -175,6 +194,8 @@ struct ps2sd_unit_context {
 	long cnvdstrate;
 	int intbufcount;
 	unsigned char *intbuf;
+
+	struct ps2iopmem_list *iopmemlist;
 };
 
 /*

@@ -1,12 +1,12 @@
 /*
  *
- *        Copyright (C) 2000  Sony Computer Entertainment Inc.
+ *        Copyright (C) 2000, 2002  Sony Computer Entertainment Inc.
  *
  * This file is subject to the terms and conditions of the GNU General
  * Public License Version 2. See the file "COPYING" in the main
  * directory of this archive for more details.
  *
- * $Id: dirent.c,v 1.11 2000/10/12 12:23:57 takemura Exp $
+ * $Id: dirent.c,v 1.1.2.2 2002/04/17 11:29:40 takemura Exp $
  */
 #include <asm/uaccess.h>
 
@@ -15,7 +15,7 @@
 #include <linux/stat.h>
 #include <linux/config.h>
 #include <linux/init.h>
-#include <linux/malloc.h>
+#include <linux/slab.h>
 #include <asm/bitops.h>
 
 #include "mcfs.h"
@@ -52,14 +52,6 @@ int ps2mcfs_is_pseudo_ino(unsigned long ino)
 	return (ino & (1<<31));
 }
 
-char* ps2mcfs_terminate_name(const char *name, int namelen)
-{
-	static char buf[PS2MC_NAME_MAX+1];
-	memcpy(buf, name, MIN(namelen, PS2MC_NAME_MAX));
-	buf[MIN(namelen, PS2MC_NAME_MAX)] = '\0';
-	return (buf);
-}
-
 static int ps2mcfs_compare_name(struct ps2mcfs_dirent *de, const char *name,
 			      int namelen)
 {
@@ -72,6 +64,7 @@ int ps2mcfs_init_dirent(void)
 {
 	int i;
 
+	ps2sif_assertlock(ps2mcfs_lock, "mcfs_init_dirent");
 	INIT_LIST_HEAD(&free_dirents);
 	for (i = 0; i < ARRAYSIZEOF(active_dirents); i++)
 		INIT_LIST_HEAD(&active_dirents[i]);
@@ -83,17 +76,21 @@ struct ps2mcfs_dirent* ps2mcfs_alloc_dirent(struct ps2mcfs_dirent *parent,
 					    const char *name, int namelen)
 {
 	struct ps2mcfs_dirent *newent = NULL;
+	char buf[PS2MC_NAME_MAX + 1];
 
-	TRACE("ps2mcfs_alloc_dirent(%s)\n", ps2mcfs_terminate_name(name, namelen));
+	ps2mc_terminate_name(buf, name, namelen);
+	TRACE("ps2mcfs_alloc_dirent(%s)\n", buf);
+	ps2sif_assertlock(ps2mcfs_lock, "mcfs_alloc_dirent");
 	if (list_empty(&free_dirents)) {
 		if (PS2MCFS_MAX_DIRENTS <= nents) {
 			printk(KERN_CRIT
 			       "ps2mcfs: too many directory entries\n");
-			return (NULL);
+			newent = NULL;
+			goto out;
 		}
 		newent = kmalloc(sizeof(struct ps2mcfs_dirent), GFP_KERNEL);
 		if (!newent)
-			return (NULL);
+			goto out;
 		all_dirents[nents] = newent;
 		memset(newent, 0, sizeof(struct ps2mcfs_dirent));
 		newent->no = nents;
@@ -115,6 +112,7 @@ struct ps2mcfs_dirent* ps2mcfs_alloc_dirent(struct ps2mcfs_dirent *parent,
 	memcpy(newent->name, name, newent->namelen);
 
 	list_add(&newent->hashlink, &active_dirents[HASH(newent->ino)]);
+ out:
 
 	return (newent);
 }
@@ -123,14 +121,17 @@ struct ps2mcfs_dirent* ps2mcfs_find_dirent(struct ps2mcfs_dirent *parent,
 					   const char *name, int namelen)
 {
 	struct list_head *tmp;
+	char buf[PS2MC_NAME_MAX + 1];
 
-	TRACE("ps2mcfs_find_dirent(%s)\n", ps2mcfs_terminate_name(name, namelen));
+	ps2mc_terminate_name(buf, name, namelen);
+	TRACE("ps2mcfs_find_dirent(%s)\n", buf);
+	ps2sif_assertlock(ps2mcfs_lock, "mcfs_find_dirent");
 
 	for (tmp = parent->sub.next; tmp != &parent->sub; tmp = tmp->next) {
 		struct ps2mcfs_dirent *de;
 		de = list_entry(tmp, struct ps2mcfs_dirent, next);
 		if (ps2mcfs_compare_name(de, name, namelen) == 0)
-			return de;
+			return (de);
 	}
 
 	return (NULL);
@@ -141,6 +142,7 @@ struct ps2mcfs_dirent* ps2mcfs_find_dirent_ino(unsigned long ino)
 	struct list_head *tmp;
 
 	TRACE("ps2mcfs_find_dirent_ino(%ld)\n", ino);
+	ps2sif_assertlock(ps2mcfs_lock, "mcfs_find_dirent_ino");
 
 	for (tmp = active_dirents[HASH(newent->ino)].next;
 	     tmp != &active_dirents[HASH(newent->ino)]; tmp = tmp->next) {
@@ -156,7 +158,7 @@ struct ps2mcfs_dirent* ps2mcfs_find_dirent_ino(unsigned long ino)
 struct ps2mcfs_dirent* ps2mcfs_find_dirent_no(int no)
 {
 	TRACE("ps2mcfs_find_dirent_no(%d)\n", no);
-
+	ps2sif_assertlock(ps2mcfs_lock, "mcfs_find_dirent_no");
 	if (no < 0 || nents <= no)
 		return (NULL);
 
@@ -177,24 +179,33 @@ static void ps2mcfs_clean_dirent(struct ps2mcfs_dirent *de)
 
 void ps2mcfs_ref_dirent(struct ps2mcfs_dirent *de)
 {
-	TRACE("ps2mcfs_ref_dirent(%s): refcount=%d++\n",
-	      ps2mcfs_terminate_name(de->name, de->namelen), de->refcount);
+	char buf[PS2MC_NAME_MAX + 1];
+
+	ps2mc_terminate_name(buf, de->name, de->namelen);
+	TRACE("ps2mcfs_ref_dirent(%s): refcount=%d++\n", buf, de->refcount);
+	ps2sif_assertlock(ps2mcfs_lock, "mcfs_ref_dirent");
 	de->refcount++;
 }
 
 void ps2mcfs_unref_dirent(struct ps2mcfs_dirent *de)
 {
-	TRACE("ps2mcfs_unref_dirent(%s): refcount=%d--\n",
-	      ps2mcfs_terminate_name(de->name, de->namelen), de->refcount);
+	char buf[PS2MC_NAME_MAX + 1];
+
+	ps2mc_terminate_name(buf, de->name, de->namelen);
+	TRACE("ps2mcfs_unref_dirent(%s): refcount=%d--\n", buf, de->refcount);
+	ps2sif_assertlock(ps2mcfs_lock, "mcfs_unref_dirent");
 	if (--de->refcount == 0)
 		ps2mcfs_free_dirent(de);
 }
 
 void ps2mcfs_free_dirent(struct ps2mcfs_dirent *de)
 {
+	char buf[PS2MC_NAME_MAX + 1];
+
+	ps2mc_terminate_name(buf, de->name, de->namelen);
 	TRACE("ps2mcfs_free_dirent(%s) entries=%d(%d)\n",
-	      ps2mcfs_terminate_name(de->name, de->namelen),
-	      nents, nfreeents + 1);
+	      buf, nents, nfreeents + 1);
+	ps2sif_assertlock(ps2mcfs_lock, "mcfs_free_dirent");
 
 	list_del(&de->next);
 	list_del(&de->hashlink);
@@ -237,6 +248,8 @@ ps2mcfs_invalidate_dirents(struct ps2mcfs_root *root)
 
 	TRACE("ps2mcfs_invalidate_dirents(card%02x)\n", root->portslot);
 
+	if (ps2sif_lock_interruptible(ps2mcfs_lock, "mcfs_invalidate_dirents") < 0)
+		return;
 	for (i = 0; i < ARRAYSIZEOF(active_dirents); i++) {
 		for (p = active_dirents[i].next;
 		     p != &active_dirents[i]; p = p->next) {
@@ -271,4 +284,5 @@ ps2mcfs_invalidate_dirents(struct ps2mcfs_root *root)
 			}
 		}
 	}
+	ps2sif_unlock(ps2mcfs_lock);
 }

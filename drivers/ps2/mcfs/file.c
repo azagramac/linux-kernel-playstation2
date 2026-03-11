@@ -1,12 +1,12 @@
 /*
  *
- *        Copyright (C) 2000  Sony Computer Entertainment Inc.
+ *        Copyright (C) 2000, 2002  Sony Computer Entertainment Inc.
  *
  * This file is subject to the terms and conditions of the GNU General
  * Public License Version 2. See the file "COPYING" in the main
  * directory of this archive for more details.
  *
- * $Id: file.c,v 1.15 2000/10/12 12:23:57 takemura Exp $
+ * $Id: file.c,v 1.1.2.3 2002/04/22 07:54:41 takemura Exp $
  */
 #include <asm/uaccess.h>
 
@@ -17,7 +17,7 @@
 #include <linux/config.h>
 #include <linux/init.h>
 #include <linux/unistd.h>
-#include <linux/malloc.h>
+#include <linux/slab.h>
 #include <linux/pagemap.h>
 #include <linux/fs.h>
 #include <asm/bitops.h>
@@ -25,14 +25,10 @@
 #include "mcfs.h"
 #include "mcfs_debug.h"
 
-//#define PS2MCFS_USE_SEM
 #define PS2MCFS_FILEBUFSIZE	1024
 #define ALIGN(a, n)	((__typeof__(a))(((unsigned long)(a) + (n) - 1) / (n) * (n)))
 #define MIN(a, b)	((a) < (b) ? (a) : (b))
 
-#ifdef PS2MCFS_USE_SEM
-struct semaphore ps2mcfs_filesem;
-#endif
 char *ps2mcfs_filebuf;
 void *dmabuf;
 
@@ -42,40 +38,31 @@ static void ps2mcfs_truncate(struct inode *);
 static int ps2mcfs_open(struct inode *, struct file *);
 static int ps2mcfs_release(struct inode *, struct file *);
 static int ps2mcfs_readpage(struct file *, struct page *);
-static int ps2mcfs_bmap(struct inode *, int);
+static int ps2mcfs_writepage(struct page *);
+static int ps2mcfs_prepare_write(struct file *, struct page *, unsigned, unsigned);
+static int ps2mcfs_get_block(struct inode *, long, struct buffer_head *, int);
+static int ps2mcfs_bmap(struct address_space *, long);
 
-static struct file_operations ps2mcfs_file_operations = {
-	NULL,			/* lseek	*/
-	ps2mcfs_read,		/* read		*/
-	ps2mcfs_write,		/* write	*/
-	NULL,			/* readdir	*/
-	NULL,			/* poll		*/
-	NULL,			/* ioctl	*/
-	generic_file_mmap,	/* mmap		*/
-	ps2mcfs_open,		/* open		*/
-	NULL,			/* flush	*/
-	ps2mcfs_release,	/* release	*/
-	NULL			/* fsync	*/
+struct file_operations ps2mcfs_file_operations = {
+	read:		ps2mcfs_read,
+	write:		ps2mcfs_write,
+	mmap:		generic_file_mmap,
+	open:		ps2mcfs_open,
+	release:	ps2mcfs_release,
 };
 
 struct inode_operations ps2mcfs_file_inode_operations = {
-	&ps2mcfs_file_operations,	/* file-ops	*/
-	NULL,			/* create	*/
-	NULL,			/* lookup	*/
-	NULL,			/* link		*/
-	NULL,			/* unlink	*/
-	NULL,			/* symlink	*/
-	NULL,			/* mkdir	*/
-	NULL,			/* rmdir	*/
-	NULL,			/* mknod	*/
-	NULL,			/* rename	*/
-	NULL,			/* readlink	*/
-	NULL,			/* follow_link	*/
-	ps2mcfs_readpage,	/* readpage	*/
-	NULL,			/* writepage	*/
-	ps2mcfs_bmap,		/* bmap		*/
-	ps2mcfs_truncate,	/* truncate	*/
-	NULL			/* permission	*/
+	truncate:		ps2mcfs_truncate,
+	setattr:		ps2mcfs_setattr,
+};
+
+struct address_space_operations ps2mcfs_addrspace_operations = {
+	readpage:		ps2mcfs_readpage,
+	writepage:		ps2mcfs_writepage,
+	sync_page:		block_sync_page,
+	prepare_write:		ps2mcfs_prepare_write,
+	commit_write:		generic_commit_write,
+	bmap:			ps2mcfs_bmap,
 };
 
 int
@@ -84,14 +71,7 @@ ps2mcfs_init_filebuf()
 	int dtabsz = ps2mc_getdtablesize();
 
 	TRACE("ps2mcfs_init_filebuf()\n");
-
-#if 0
-	dtabsz = 1; /* XXX */
-#endif
-
-#ifdef PS2MCFS_USE_SEM
-	sema_init(&ps2mcfs_filesem, dtabsz);
-#endif
+	ps2sif_assertlock(ps2mcfs_lock, "mcfs_init_filebuf");
 
 	dmabuf = kmalloc(PS2MCFS_FILEBUFSIZE * dtabsz + 64, GFP_KERNEL);
 	if (dmabuf == NULL)
@@ -106,6 +86,7 @@ ps2mcfs_exit_filebuf()
 {
 
 	TRACE("ps2mcfs_exit_filebuf()\n");
+	ps2sif_assertlock(ps2mcfs_lock, "mcfs_exit_filebuf");
 	if (dmabuf != NULL)
 		kfree(dmabuf);
 	dmabuf = NULL;
@@ -120,17 +101,14 @@ ps2mcfs_exit_filebuf()
 static ssize_t
 ps2mcfs_rw(struct inode *inode, char *buf, size_t nbytes, loff_t *ppos, int mode)
 {
-	struct ps2mcfs_dirent *de = inode->u.generic_ip;
+	struct ps2mcfs_dirent *de;
 	int fd = -1;
 	int res, nreads, pos;
 	char *filebuf;
 
+	de = inode->u.generic_ip;
 	if (de->flags & PS2MCFS_DIRENT_INVALID)
 		return -EIO;
-
-#ifdef PS2MCFS_USE_SEM
-	down(&ps2mcfs_filesem);
-#endif
 
 	/*
 	 * get full-path-name and open file
@@ -217,12 +195,6 @@ ps2mcfs_rw(struct inode *inode, char *buf, size_t nbytes, loff_t *ppos, int mode
 	res = (nreads == 0) ? res : nreads;
 
  out:
-	if (0 <= fd)
-		ps2mcfs_put_fd(de, fd);
-#ifdef PS2MCFS_USE_SEM
-	up(&ps2mcfs_filesem);
-#endif
-
 	TRACE("ps2mcfs_rw(): res=%d\n", res);
 
 	return (res);
@@ -234,20 +206,19 @@ ps2mcfs_create(struct ps2mcfs_dirent *de)
 	int res;
 	const char *path;
 
+	/* need the lock to call get_fd() */
+	res = ps2sif_lock_interruptible(ps2mcfs_lock, "mcfs_read");
+	if (res < 0)
+		return (res);
+
 	path = ps2mcfs_get_path(de);
 	TRACE("ps2mcfs_create(%s)\n", path);
 	ps2mcfs_put_path(de, path);
 
-#ifdef PS2MCFS_USE_SEM
-	down(&ps2mcfs_filesem);
-#endif
 	if (0 <= (res = ps2mcfs_get_fd(de, O_RDWR | O_CREAT))) {
-		ps2mcfs_put_fd(de, res);
 		res = 0; /* succeeded */
 	}
-#ifdef PS2MCFS_USE_SEM
-	up(&ps2mcfs_filesem);
-#endif
+	ps2sif_unlock(ps2mcfs_lock);
 
 	return (res);
 }
@@ -255,10 +226,18 @@ ps2mcfs_create(struct ps2mcfs_dirent *de)
 static ssize_t
 ps2mcfs_read(struct file *filp, char * buf, size_t count, loff_t *ppos)
 {
+	int res;
 	TRACE("ps2mcfs_read(filp=%p, pos=%ld)\n", filp, (long)*ppos);
 
-	return ps2mcfs_rw(filp->f_dentry->d_inode, buf,
-			  count, ppos, READ_MODE|USER_COPY);
+	res = ps2sif_lock_interruptible(ps2mcfs_lock, "mcfs_read");
+	if (res < 0)
+		return (res);
+
+	res = ps2mcfs_rw(filp->f_dentry->d_inode, buf,
+			 count, ppos, READ_MODE|USER_COPY);
+	ps2sif_unlock_interruptible(ps2mcfs_lock);
+
+	return (res);
 }
 
 static ssize_t
@@ -268,15 +247,20 @@ ps2mcfs_write(struct file *filp, const char * buf, size_t count, loff_t *ppos)
 	struct inode *inode = filp->f_dentry->d_inode;
 
 	TRACE("ps2mcfs_write(filp=%p, pos=%ld)\n", filp, (long)*ppos);
+	res = ps2sif_lock_interruptible(ps2mcfs_lock, "mcfs_write");
+	if (res < 0)
+		return (res);
 
 	res = ps2mcfs_rw(filp->f_dentry->d_inode, (char*)buf,
 			 count, ppos, WRITE_MODE|USER_COPY);
 	if (res < 0)
-		return (res);
+		goto out;
 
 	if (inode->i_size < *ppos)
 		inode->i_size = *ppos; /* file size was extended */
 	inode->i_mtime = CURRENT_TIME;
+ out:
+	ps2sif_unlock_interruptible(ps2mcfs_lock);
 
 	return (res);
 }
@@ -284,17 +268,21 @@ ps2mcfs_write(struct file *filp, const char * buf, size_t count, loff_t *ppos)
 static int
 ps2mcfs_open(struct inode *inode, struct file *filp)
 {
+	int res;
 	struct ps2mcfs_dirent *de = inode->u.generic_ip;
 	const char *path;
 
 	path = ps2mcfs_get_path(de);
-
-	TRACE("ps2mcfs_open(%path)\n", path);
-
+	TRACE("ps2mcfs_open(%s)\n", path);
 	if (*path == '\0')
 		return -ENAMETOOLONG; /* path name might be too long */
-
 	ps2mcfs_put_path(de, path);
+
+	res = ps2sif_lock_interruptible(ps2mcfs_lock, "mcfs_read");
+	if (res < 0)
+		return (res);
+	ps2mcfs_ref_dirent(de);
+	ps2sif_unlock_interruptible(ps2mcfs_lock);
 
 	return (0);
 }
@@ -302,15 +290,20 @@ ps2mcfs_open(struct inode *inode, struct file *filp)
 static int
 ps2mcfs_release(struct inode *inode, struct file *filp)
 {
+	int res;
 	struct ps2mcfs_dirent *de = inode->u.generic_ip;
 	const char *path;
 
 	path = ps2mcfs_get_path(de);
-
-	TRACE("ps2mcfs_release(%path)\n", path);
-
-	ps2mcfs_free_fd(de);
+	TRACE("ps2mcfs_release(%s)\n", path);
 	ps2mcfs_put_path(de, path);
+
+	res = ps2sif_lock_interruptible(ps2mcfs_lock, "mcfs_read");
+	if (res < 0)
+		return (res);
+	ps2mcfs_free_fd(de);
+	ps2mcfs_unref_dirent(de);
+	ps2sif_unlock_interruptible(ps2mcfs_lock);
 
 	return (0);
 }
@@ -318,72 +311,69 @@ ps2mcfs_release(struct inode *inode, struct file *filp)
 static int
 ps2mcfs_readpage(struct file *filp, struct page *page)
 {
-	struct inode *inode = filp->f_dentry->d_inode;
-	struct ps2mcfs_dirent *de = inode->u.generic_ip;
-	int res;
-	loff_t pos;
-
-	atomic_inc(&page->count);
-	set_bit(PG_locked, &page->flags);
-#ifdef PS2MCFS_DEBUG
-	{
-		const char *path;
-		path = ps2mcfs_get_path(de);
-		DPRINT(DBG_READPAGE, "ps2mcfs_readpage(%s, %lx)\n",
-		       path, page->offset);
-		ps2mcfs_put_path(de, path);
-	}
-#endif
-
-	pos = page->offset;
-	res = ps2mcfs_rw(filp->f_dentry->d_inode, (void*)page_address(page),
-			 PAGE_SIZE, &pos, READ_MODE);
-	if (res < 0)
-		set_bit(PG_error, &page->flags);
-	if (0 <= res && res != PAGE_SIZE)
-		memset((void*)(page_address(page) + res), 0, PAGE_SIZE - res);
-
-	set_bit(PG_uptodate, &page->flags);
-	clear_bit(PG_locked, &page->flags);
-	wake_up(&page->wait);
-	__free_page(page);
-
-	return (res < 0) ? res : 0;
+	return block_read_full_page(page, ps2mcfs_get_block);
 }
 
 static int
-ps2mcfs_bmap(struct inode *inode, int block)
+ps2mcfs_bmap(struct address_space *addrspace, long block)
 {
-	struct ps2mcfs_dirent *de = inode->u.generic_ip;
-	int block_shift;
-	int sector;
+	return generic_block_bmap(addrspace, block, ps2mcfs_get_block);
+}
 
+static int
+ps2mcfs_get_block(struct inode *inode, long block, struct buffer_head *bh,
+	      int create)
+{
+	struct ps2mcfs_dirent *de;
+	int block_shift;
+	long sector;
+
+	ps2sif_lock(ps2mcfs_lock, "mcfs_bmap");
+	de = inode->u.generic_ip;
 	block_shift = de->root->block_shift;
 	if ((1 << PS2MCFS_SECTOR_BITS) <= (block << block_shift)) {
 		printk("ps2mcfs_bmap(): block number is too big\n");
-		return (-1);
+		ps2sif_unlock(ps2mcfs_lock);
+		return (-EINVAL);
 	}
 
-	if (de->flags & PS2MCFS_DIRENT_INVALID)
-		return (-1);
+	if (de->flags & PS2MCFS_DIRENT_INVALID) {
+		ps2sif_unlock(ps2mcfs_lock);
+		return (-EINVAL);
+	}
 
 	sector = ((de->no << PS2MCFS_SECTOR_BITS) >> block_shift) | block;
-	if (!(de->flags & PS2MCFS_DIRENT_BMAPPED)) {
-		ps2mcfs_ref_dirent(de);
-		de->flags |= PS2MCFS_DIRENT_BMAPPED;
-	}
+	de->flags |= PS2MCFS_DIRENT_BMAPPED;
 
 #ifdef PS2MCFS_DEBUG
 	{
 	const char *path;
 	path = ps2mcfs_get_path(de);
-	DPRINT(DBG_BLOCKRW, "ps2mcfs_bmap(%s): block=%x -> %x\n",
+	DPRINT(DBG_BLOCKRW, "ps2mcfs_bmap(%s): block=%lx -> %lx\n",
 	       path, block, sector);
 	ps2mcfs_put_path(de, path);
 	}
 #endif
+	ps2sif_unlock(ps2mcfs_lock);
 
-	return (sector);
+	bh->b_dev = inode->i_dev;
+	bh->b_blocknr = sector;
+	bh->b_state |= (1 << BH_Mapped);
+
+	return (0);
+}
+
+static int
+ps2mcfs_writepage(struct page *page)
+{
+	return block_write_full_page(page, ps2mcfs_get_block);
+}
+
+static int
+ps2mcfs_prepare_write(struct file *file, struct page *page,
+		      unsigned from, unsigned to)
+{
+	return block_prepare_write(page, from, to, ps2mcfs_get_block);
 }
 
 int
@@ -398,32 +388,43 @@ ps2mcfs_blkrw(int rw, int sector, void *buffer, int nsectors)
         DPRINT(DBG_BLOCKRW, "ps2mcfs: %s dirent=%d sect=%x, len=%d, addr=%p\n",
 	       rw ? "write" : "read", dno, sector, nsectors, buffer);
 
+	ps2sif_lock(ps2mcfs_lock, "mcfs_bmap");
 	if ((de = ps2mcfs_find_dirent_no(dno)) == NULL ||
-	    de->inode == NULL)
-		return (-ENOENT);
+	    de->inode == NULL) {
+		res = -ENOENT;
+		goto out;
+	}
 
-	if (de->inode->i_size < (sector + nsectors) * 512)
-		return (-EIO);
+	if (de->inode->i_size < (sector + nsectors) * 512) {
+		res = -EIO;
+		goto out;
+	}
 
 	pos = sector * 512;
 	res = ps2mcfs_rw(de->inode, buffer, nsectors * 512, &pos,
 			 rw ? WRITE_MODE : READ_MODE);
 
-	return (res == nsectors * 512 ? 0 : -EIO);
+	res = (res == nsectors * 512 ? 0 : -EIO);
+ out:
+	ps2sif_unlock(ps2mcfs_lock);
+
+	return (res);
 }
 
 static void
 ps2mcfs_truncate(struct inode *inode)
 {
-	struct ps2mcfs_dirent *de = inode->u.generic_ip;
+	struct ps2mcfs_dirent *de;
 	const char *path;
 	struct ps2mc_dirent mcdirent;
 
+	ps2sif_lock(ps2mcfs_lock, "truncate");
+	de = inode->u.generic_ip;
 	path = ps2mcfs_get_path(de);
 	if (*path == '\0')
 		return; /* path name might be too long */
 
-	TRACE("ps2mcfs_truncate(%s): size=%ld\n", path, inode->i_size);
+	TRACE("ps2mcfs_truncate(%s): size=%lld\n", path, inode->i_size);
 
 	if (de->flags & PS2MCFS_DIRENT_INVALID)
 		goto out;
@@ -462,5 +463,7 @@ ps2mcfs_truncate(struct inode *inode)
 
  out:
 	ps2mcfs_put_path(de, path);
+	ps2sif_unlock(ps2mcfs_lock);
+
 	return;
 }

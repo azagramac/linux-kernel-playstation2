@@ -14,6 +14,8 @@
 #include <linux/ctype.h>
 #include <linux/fs.h>
 #include <linux/sysctl.h>
+#define __NO_VERSION__
+#include <linux/module.h>
 
 #include <asm/uaccess.h>
 #include <linux/sunrpc/types.h>
@@ -23,14 +25,14 @@
 /*
  * Declare the debug flags here
  */
-unsigned int	rpc_debug  = 0;
-unsigned int	nfs_debug  = 0;
-unsigned int	nfsd_debug = 0;
-unsigned int	nlm_debug  = 0;
+unsigned int	rpc_debug;
+unsigned int	nfs_debug;
+unsigned int	nfsd_debug;
+unsigned int	nlm_debug;
 
 #ifdef RPC_DEBUG
 
-static struct ctl_table_header *sunrpc_table_header = NULL;
+static struct ctl_table_header *sunrpc_table_header;
 static ctl_table		sunrpc_table[];
 
 void
@@ -38,11 +40,9 @@ rpc_register_sysctl(void)
 {
 	if (!sunrpc_table_header) {
 		sunrpc_table_header = register_sysctl_table(sunrpc_table, 1);
-#ifdef MODULE
 #ifdef CONFIG_PROC_FS
 		if (sunrpc_table[0].de)
-			sunrpc_table[0].de->fill_inode = rpc_modcount;
-#endif
+			sunrpc_table[0].de->owner = THIS_MODULE;
 #endif
 	}
 			
@@ -57,13 +57,13 @@ rpc_unregister_sysctl(void)
 	}
 }
 
-int
+static int
 proc_dodebug(ctl_table *table, int write, struct file *file,
 				void *buffer, size_t *lenp)
 {
 	char		tmpbuf[20], *p, c;
 	unsigned int	value;
-	int		left, len;
+	size_t		left, len;
 
 	if ((file->f_pos && !write) || !*lenp) {
 		*lenp = 0;
@@ -76,13 +76,8 @@ proc_dodebug(ctl_table *table, int write, struct file *file,
 		if (!access_ok(VERIFY_READ, buffer, left))
 			return -EFAULT;
 		p = (char *) buffer;
-#if LINUX_VERSION_CODE >= 0x020100
 		while (left && __get_user(c, p) >= 0 && isspace(c))
 			left--, p++;
-#else
-		while (left && (c = get_fs_byte(p)) >= 0 && isspace(c))
-			left--, p++;
-#endif
 		if (!left)
 			goto done;
 

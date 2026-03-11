@@ -4,7 +4,7 @@
  *	(c) 1998 Red Hat Software
  *
  *	This software may be used and distributed according to the 
- *	terms of the GNU Public License, incorporated herein by 
+ *	terms of the GNU General Public License, incorporated herein by 
  *	reference.
  *
  *	This example is designed to be built in the linux/drivers/sound
@@ -27,7 +27,6 @@
 #include <asm/io.h>
 
 #include "sound_config.h"
-#include "soundmodule.h"
 
 /*
  *	Define our PCI vendor ID here
@@ -78,9 +77,9 @@ static int mycard_install(struct pci_dev *pcidev)
 	 *	For the example we will only initialise the MSS
 	 */
 	 	
-	iobase = pcidev->base_address[0] & PCI_BASE_ADDRESS_IO_MASK;
-	mssbase = pcidev->base_address[1] & PCI_BASE_ADDRESS_IO_MASK;
-	mpubase = pcidev->base_address[2] & PCI_BASE_ADDRESS_IO_MASK;
+	iobase = pci_resource_start(pcidev, 0);
+	mssbase = pci_resource_start(pcidev, 1);
+	mpubase = pci_resource_start(pcidev, 2);
 	
 	/*
 	 *	Reset the board
@@ -137,7 +136,13 @@ static int mycard_install(struct pci_dev *pcidev)
 	 */
 	 
 	mss_data[cards].slots[3] = ad1848_init("MyCard MSS 16bit", 
-			mssbase, mss_data[cards].irq);
+			mssbase,
+			mss_data[cards].irq,
+			mss_data[cards].dma,
+			mss_data[cards].dma,
+			0,
+			0,
+			THIS_MODULE);
 
 	cards++;	
 	return 1;
@@ -160,6 +165,8 @@ int init_mycard(void)
 		
 	while((pcidev = pci_find_device(PCI_VENDOR_MYIDENT, PCI_DEVICE_ID_MYIDENT_MYCARD1, pcidev))!=NULL)
 	{
+		if (pci_enable_device(pcidev))
+			continue;
 		count+=mycard_install(pcidev);
 		if(count)
 			return 0;
@@ -185,17 +192,13 @@ int init_module(void)
 		printk(KERN_ERR "No "CARD_NAME" cards found.\n");
 		return -ENODEV;
 	}
-	/*
-	 *	Binds us to the sound subsystem	
-	 */
-	SOUND_LOCK;
+
 	return 0;
 }
 
 /*
  *	This is called when it is removed. It will only be removed 
- *	when its use count is 0. For sound the SOUND_LOCK/SOUND_UNLOCK
- *	macros hide the entire work for this.
+ *	when its use count is 0.
  */
  
 void cleanup_module(void)
@@ -216,9 +219,5 @@ void cleanup_module(void)
 		 */
 		sound_unload_audiodevice(mss_data[i].slots[3]);
 	}
-	/*
-	 *	Final clean up with the sound layer
-	 */
-	SOUND_LOCK_END;
 }
 

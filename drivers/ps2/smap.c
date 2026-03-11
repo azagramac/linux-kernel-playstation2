@@ -1,7 +1,7 @@
 /*
  *  smap.c -- PlayStation 2 Ethernet device driver
  *
- *	Copyright (C) 2001  Sony Computer Entertainment Inc.
+ *	Copyright (C) 2001, 2002  Sony Computer Entertainment Inc.
  *
  *  This file is subject to the terms and conditions of the GNU General
  *  Public License Version 2. See the file "COPYING" in the main
@@ -16,20 +16,30 @@ struct smap_chan *smap_chan = NULL;
 
 /*--------------------------------------------------------------------------*/
 
-static int  smap_start_xmit(struct sk_buff *skb, struct device *net_dev);
-static void smap_tx_intr(struct device *net_dev, u_int16_t intstat);
-static void smap_rx_intr(struct device *net_dev, u_int16_t intstat);
-static void smap_emac3_intr(struct device *net_dev);
+static void smap_skb_queue_init(struct smap_chan *smap, struct sk_buff_head *head);
+static void smap_skb_enqueue(struct sk_buff_head *head, struct sk_buff *newsk);
+static void smap_skb_requeue(struct sk_buff_head *head, struct sk_buff *newsk);
+static struct sk_buff * smap_skb_dequeue(struct sk_buff_head *head);
+static void smap_skb_queue_clear(struct smap_chan *smap, struct sk_buff_head *head);
+static int  smap_start_xmit(struct sk_buff *skb, struct net_device *net_dev);
+static int  smap_start_xmit2(struct smap_chan *smap);
+static void smap_tx_intr(struct net_device *net_dev);
+static void smap_rx_intr(struct net_device *net_dev);
+static void smap_emac3_intr(struct net_device *net_dev);
 static void smap_interrupt(int irq, void *dev_id, struct pt_regs *pt_regs);
 static u_int8_t smap_bitrev(u_int8_t val);
 static u_int32_t smap_crc32(u_int32_t crcval, u_int8_t cval);
 static u_int32_t smap_calc_crc32(struct smap_chan *smap, u_int8_t *addr);
 static int  smap_store_new_mc_list(struct smap_chan *smap);
-static void smap_multicast_list(struct device *net_dev);
-static struct net_device_stats * smap_get_stats(struct device *net_dev);
-static int  smap_open(struct device *net_dev);
-static int  smap_close(struct device *net_dev);
-static int  smap_ioctl(struct device *net_dev, struct ifreq *ifr, int cmd);
+static void smap_multicast_list(struct net_device *net_dev);
+static struct net_device_stats * smap_get_stats(struct net_device *net_dev);
+static int  smap_open(struct net_device *net_dev);
+static int  smap_close(struct net_device *net_dev);
+static int  smap_ioctl(struct net_device *net_dev, struct ifreq *ifr, int cmd);
+#ifdef HAVE_TX_TIMEOUT
+static void smap_tx_timeout(struct net_device *net_dev);
+static int  smap_timeout_thread(void *arg);
+#endif /* HAVE_TX_TIMEOUT */
 static void smap_clear_all_interrupt(struct smap_chan *smap);
 static void smap_interrupt_XXable(struct smap_chan *smap, int enable_flag);
 static void smap_txrx_XXable(struct smap_chan *smap, int enable_flag);
@@ -52,7 +62,7 @@ static void smap_force_spd_10M(struct smap_chan *smap);
 static void smap_confirm_force_spd(unsigned long arg);
 static void smap_phy_set_dsp(struct smap_chan *smap);
 static void smap_reset(struct smap_chan *smap, int reset_only);
-static void smap_print_mac_address(struct smap_chan *smap);
+static void smap_print_mac_address(struct smap_chan *smap, u_int8_t *addr);
 static int  smap_get_node_addr(struct smap_chan *smap);
 static void smap_base_init(struct smap_chan *smap);
 static void smap_dump_packet(struct smap_chan *smap, u_int8_t *ptr, int length);
@@ -60,139 +70,309 @@ static void smap_dump_txbd(struct smap_chan *smap);
 static void smap_dump_rxbd(struct smap_chan *smap);
 static void smap_dump_reg(struct smap_chan *smap);
 static void smap_dump_emac3_reg(struct smap_chan *smap);
+static void smap_dma_force_break(struct smap_chan *smap);
+static void smap_rpcend_notify(void *arg);
+static void smap_dma_setup(struct smap_chan *smap);
+static void smap_run(struct smap_chan *smap);
+static int  smap_thread(void *arg);
 static void smap_chk_linkvalid(struct smap_chan *smap);
 static int  smap_chk_linkvalid_thread(void *arg);
 static int  smap_init_thread(void *arg);
-static int  smap_probe(void);
 
 /*--------------------------------------------------------------------------*/
 
-static int
-smap_start_xmit(struct sk_buff *skb, struct device *net_dev)
+static void
+smap_skb_queue_init(struct smap_chan *smap, struct sk_buff_head *head)
 {
-	struct smap_chan *smap = net_dev->priv;
-	int retval = 0;
-	int i, txlen;
-	u_int32_t txmode0;
-	u_int32_t *datap;
-	volatile struct smapbd *txbd = &smap->txbd[smap->txbds];
 	unsigned long flags;
 
-	save_flags(flags); cli();
+	spin_lock_irqsave(&smap->spinlock, flags);
+	(void)skb_queue_head_init(head);
+	spin_unlock_irqrestore(&smap->spinlock, flags);
+
+	return;
+}
+
+static void
+smap_skb_enqueue(struct sk_buff_head *head, struct sk_buff *newsk)
+{
+	(void)skb_queue_tail(head, newsk);
+	return;
+}
+
+static void
+smap_skb_requeue(struct sk_buff_head *head, struct sk_buff *newsk)
+{
+	(void)skb_queue_head(head, newsk);
+	return;
+}
+
+static struct sk_buff *
+smap_skb_dequeue(struct sk_buff_head *head)
+{
+	struct sk_buff *skb;
+
+	skb = skb_dequeue(head);
+	return(skb);
+}
+
+static void
+smap_skb_queue_clear(struct smap_chan *smap, struct sk_buff_head *head)
+{
+	struct sk_buff *skb;
+	unsigned long flags;
+
+	spin_lock_irqsave(&smap->spinlock, flags);
+	while (head->qlen) {
+		skb = smap_skb_dequeue(head);
+		if (skb)
+			dev_kfree_skb(skb);
+	}
+	spin_unlock_irqrestore(&smap->spinlock, flags);
+
+	return;
+}
+
+/*--------------------------------------------------------------------------*/
+
+/* return value: 0 if success, !0 if error */
+static int
+smap_start_xmit(struct sk_buff *skb, struct net_device *net_dev)
+{
+	struct smap_chan *smap = net_dev->priv;
+	int qmax;
+	unsigned long flags;
+
+	spin_lock_irqsave(&smap->spinlock, flags);
 
 	if ((smap->flags & SMAP_F_LINKVALID) == 0) {
 		printk("%s: xmit: link not valid\n", net_dev->name);
-		retval = -EINVAL;
-		goto end;
-	}
-	if (skb == NULL) {
-		printk("%s: xmit: skb NULL\n", net_dev->name);
-		goto end;
-	}
-	if (skb->len > SMAP_TXMAXSIZE) {
-		printk("%s: xmit: length error(%d)\n", net_dev->name,skb->len);
-		retval = -EINVAL;
-		goto end;
-	}
-	if (smap->txbdusedcnt >= (SMAP_BD_MAX_ENTRY-1)) {
-		printk("%s: xmit: txbd is full\n", net_dev->name);
-		retval = -EBUSY;
-		goto end;
-	}
-	if (txbd->ctrl_stat & SMAP_BD_TX_READY) {
-		printk("%s: xmit: all txbd is used\n", net_dev->name);
-		retval = -EBUSY;
-		goto end;
+		spin_unlock_irqrestore(&smap->spinlock, flags);
+		return(-ENETDOWN);
 	}
 
-	/* check datalen and free buffer space */
-	/* txlen is multiple of 4 */
-	if ((skb->len%4) == 0)
-		txlen = skb->len;
-	else
-		txlen = skb->len + (4 - (skb->len%4));
-	if (txlen > smap->txfreebufsize) {
-		printk("%s: xmit: no space, txlen(%d), free space(%d)\n",
-				net_dev->name,txlen,smap->txfreebufsize);
-		retval = -ENOSPC;
+	qmax = (smap->flags & SMAP_F_DMA_TX_ENABLE) ? SMAP_BD_MAX_ENTRY/2 : 0;
+	if (smap->txqueue.qlen > qmax) {
+		netif_stop_queue(net_dev);
+		spin_unlock_irqrestore(&smap->spinlock, flags);
+		return(-EAGAIN);
+	}
+
+	(void)smap_skb_enqueue(&smap->txqueue, skb);
+	wake_up_interruptible(&smap->wait_smaprun);
+	spin_unlock_irqrestore(&smap->spinlock, flags);
+	return(0);
+}
+
+static int
+smap_start_xmit2(struct smap_chan *smap)
+{
+	struct net_device *net_dev = smap->net_dev;
+	struct sk_buff *skb = NULL;
+	int retval;
+	int i, txlen;
+	int tx_re_q;	/* re-queue and do again */
+	u_int16_t tmp_txbwp;
+	u_int32_t *datap;
+	volatile struct smapbd *txbd;
+	struct completion compl;
+	unsigned long flags;
+
+	tx_re_q = CLEAR;
+	tmp_txbwp = smap->txbwp;
+	smap->txdma_request.count = smap->txdma_request.size = 0;
+	for (i = 0; i < SMAP_DMA_ENTRIES; i++) {
+		skb = NULL;
+
+		if (((smap->flags & SMAP_F_DMA_TX_ENABLE) == 0) && (i > 0))
+			break;
+		spin_lock_irqsave(&smap->spinlock, flags);
+		skb = smap_skb_dequeue(&smap->txqueue);
+		spin_unlock_irqrestore(&smap->spinlock, flags);
+		if (skb == NULL)
+			break;
+		if (smap->txbdusedcnt + smap->txdma_request.count
+						>= (SMAP_BD_MAX_ENTRY-2)) {
+			printk("%s: xmit: txbd is full\n", net_dev->name);
+			tx_re_q |= (1 << i);
+			break;
+		}
+
+		/* check datalen and free buffer space */
+		/* txlen is multiple of 4 */
+		txlen = (skb->len + 3) & ~3;
+
+		if (smap->txdma_request.size + txlen > smap->txfreebufsize) {
+			tx_re_q |= (1 << i);
+			break;
+		}
+
+		if (smap->flags & SMAP_F_DMA_TX_ENABLE) {
+			memcpy((char *)(smap->txdma_ibuf + smap->txdma_request.size), skb->data, skb->len);
+			smap->txdma_request.sdd[i].i_addr = 
+				(unsigned int)(smap->txdma_ibuf + smap->txdma_request.size);
+		} else {
+			smap->txdma_request.sdd[i].i_addr = 0;
+		}
+		smap->txdma_request.sdd[i].f_addr = (tmp_txbwp & 0x0FFC);
+		smap->txdma_request.sdd[i].size = txlen;
+		smap->txdma_request.sdd[i].sdd_misc = (unsigned int)skb;
+		smap->txdma_request.size += txlen;
+		smap->txdma_request.count++;
+
+		tmp_txbwp = SMAP_TXBUFBASE +
+			((tmp_txbwp + txlen - SMAP_TXBUFBASE)%SMAP_TXBUFSIZE);
+	}
+	if (tx_re_q && skb) {
+		spin_lock_irqsave(&smap->spinlock, flags);
+		(void)smap_skb_requeue(&smap->txqueue, skb);
+		spin_unlock_irqrestore(&smap->spinlock, flags);
+	}
+	if (i == 0)
 		goto end;
+
+	if (smap->flags & SMAP_F_DMA_TX_ENABLE) {
+		init_completion(&compl);
+		ps2sif_writebackdcache((void *)smap->txdma_ibuf,
+						smap->txdma_request.size);
+		smap->txdma_request.command =
+				smap->txdma_request.sdd[0].f_addr;	/*XXX*/
+		smap->txdma_request.devctrl = 0;
+		smap->dma_result = 0;
+
+		if (ps2sif_callrpc(&smap->cd_smap_tx, SIFNUM_SmapDmaWrite,
+				SIF_RPCM_NOWAIT,
+				(void *)&smap->txdma_request,
+				sizeof(int) * 4,
+				&smap->dma_result, sizeof(u_int32_t),
+				(ps2sif_endfunc_t)smap_rpcend_notify,
+				(void *)&compl) != 0) {
+			if (smap->flags & SMAP_F_PRINT_MSG) {
+				printk("%s: xmit: callrpc failed, do pio to send this packet.pkt(%d)\n", net_dev->name,smap->txdma_request.count);
+			}
+			goto smappiosend;
+		}
+		wait_for_completion(&compl);
+		if (smap->dma_result != 0) {
+			printk("%s: xmit: dma break (%d)\n",
+					net_dev->name,smap->dma_result);
+			goto end;
+		}
+
+	} else {
+smappiosend:
+		skb = (struct sk_buff *)smap->txdma_request.sdd[0].sdd_misc;
+		/* clear padding bytes */
+		*(int *)&smap->txbuf[skb->len & ~3] = 0;
+		memcpy(smap->txbuf, skb->data, skb->len);
+
+		spin_lock_irqsave(&smap->spinlock, flags);
+		/* send from memory to FIFO */
+		SMAPREG16(smap,SMAP_TXFIFO_WR_PTR) =
+				smap->txdma_request.sdd[0].f_addr;
+		datap = (u_int32_t *)smap->txbuf;
+		for (i = 0; i < smap->txdma_request.sdd[0].size; i += 4) {
+							/* memory -> FIFO */
+			SMAPREG32(smap,SMAP_TXFIFO_DATA) = *datap++;
+		}
+		spin_unlock_irqrestore(&smap->spinlock, flags);
+
+		/* re-queue unsend packets */
+		for (i = smap->txdma_request.count - 1; i > 0; i--) {
+			skb = (struct sk_buff *)smap->txdma_request.sdd[i].sdd_misc;
+			smap->txdma_request.sdd[i].sdd_misc = 0;
+			if (skb) {
+				spin_lock_irqsave(&smap->spinlock, flags);
+				(void)smap_skb_requeue(&smap->txqueue, skb);
+				spin_unlock_irqrestore(&smap->spinlock, flags);
+				tx_re_q |= (1 << i);
+			}
+		}
+		smap->txdma_request.count = 1;
 	}
 
-	txmode0 = EMAC3REG_READ(smap, SMAP_EMAC3_TxMODE0);
-	if (txmode0 & E3_TX_GNP_0) {
-		retval = -EBUSY;
-		goto end;
-	}
-	if (test_and_set_bit(0, (void *)&net_dev->tbusy) != 0) {
-		int tickssofar = jiffies - net_dev->trans_start;
-
-		printk("%s: xmit timeout ticks = %d\n", net_dev->name, tickssofar);
-		net_dev->trans_start = jiffies;	/* save new timestamp */
-		retval = -EBUSY;
-		goto end;
-	}
-
-	/* clear padding bytes */
-	*(int *)&smap->txbuf[skb->len & ~3] = 0;
-	memcpy(smap->txbuf, skb->data, skb->len);
-
-	/* send from memory to FIFO */
-	SMAPREG16(smap,SMAP_TXFIFO_WR_PTR) = (smap->txbwp & 0x0FFC);
-
-	datap = (u_int32_t *)smap->txbuf;
-	for (i = 0; i < txlen; i += 4) {	/* memory -> FIFO */
-		SMAPREG32(smap,SMAP_TXFIFO_DATA) = *datap++;
-	}
 	if (smap->flags & SMAP_F_PRINT_PKT) {
-		printk("%s: xmit: mem->fifo done, len=%d,%d,ptr=0x%04x\n",
-				net_dev->name,skb->len,txlen,smap->txbwp);
-		smap_dump_packet(smap, smap->txbuf,
-					(skb->len < 60) ? skb->len : 60);
+		for (i = 0; i < smap->txdma_request.count; i++) {
+			skb = (struct sk_buff *)smap->txdma_request.sdd[i].sdd_misc;
+			printk("%s: xmit: mem->fifo done,len=%d,%d,ptr=0x%04x\n",
+				net_dev->name,skb->len,
+				smap->txdma_request.sdd[i].size,
+				smap->txdma_request.sdd[i].f_addr);
+			smap_dump_packet(smap, skb->data,
+					(skb->len < 60) ? skb->len: 60);
+
+		}
 	}
 
-	smap->txfreebufsize -= txlen;
+	spin_lock_irqsave(&smap->spinlock, flags);
+	for (i = 0; i < smap->txdma_request.count; i++) {
+		txbd = &smap->txbd[smap->txbds];
+		skb = (struct sk_buff *)smap->txdma_request.sdd[i].sdd_misc;
 
-	/* send from FIFO to ethernet */
-	txbd->length = skb->len;
-	txbd->pointer = smap->txbwp;
+		smap->txfreebufsize -= smap->txdma_request.sdd[i].size;
 
-	SMAPREG8(smap,SMAP_TXFIFO_FRAME_INC) = 1;
+		/* send from FIFO to ethernet */
+		txbd->length = skb->len;
+		txbd->pointer = SMAP_TXBUFBASE + smap->txdma_request.sdd[i].f_addr;
 
-	txbd->ctrl_stat =
-		(SMAP_BD_TX_READY|SMAP_BD_TX_GENFCS|SMAP_BD_TX_GENPAD);
-	smap->txbdusedcnt++;
+		SMAPREG8(smap,SMAP_TXFIFO_FRAME_INC) = 1;
 
+		txbd->ctrl_stat =
+			(SMAP_BD_TX_READY|SMAP_BD_TX_GENFCS|SMAP_BD_TX_GENPAD);
+		smap->txbdusedcnt++;
+
+		/* renew buffer descriptor */
+		SMAP_BD_NEXT(smap->txbds);
+	}
+
+	/* MULTI PACKET MODE */
 	EMAC3REG_WRITE(smap, SMAP_EMAC3_TxMODE0, E3_TX_GNP_0);
 						/* FIFO->ethernet */
-
 	if (smap->flags & SMAP_F_TXDNV_DISABLE) {
 		smap->flags &= ~SMAP_F_TXDNV_DISABLE;
 		SMAPREG16(smap,SMAP_INTR_ENABLE) |= INTR_TXDNV;
+		SMAPREG16(smap,SMAP_INTR_CLR) = INTR_TXDNV;
 	}
+	spin_unlock_irqrestore(&smap->spinlock, flags);
 
-	/* renew write pointer & buffer descriptor */
-	smap->txbwp = SMAP_TXBUFBASE +
-				((smap->txbwp + txlen)%SMAP_TXBUFBASE);
-	SMAP_BD_NEXT(smap->txbds);
+	/* renew write pointer */
+	if (smap->txdma_request.count > 0) {
+		i = smap->txdma_request.count - 1;
+		smap->txbwp = SMAP_TXBUFBASE +
+			((smap->txdma_request.sdd[i].f_addr + smap->txdma_request.sdd[i].size)%SMAP_TXBUFSIZE);
+	} else {
+		smap->txbwp = SMAP_TXBUFBASE;
+	}
 
 	net_dev->trans_start = jiffies;		/* save the timestamp */
 
 end:
-	restore_flags(flags);
-	if ((retval == 0) && (skb != NULL))
-		dev_kfree_skb(skb);
-	return(retval);		/* 0:success, !0:fail */
+	for (i = 0; i < smap->txdma_request.count; i++) {
+		skb = (struct sk_buff *)smap->txdma_request.sdd[i].sdd_misc;
+		smap->txdma_request.sdd[i].sdd_misc = 0;
+		if (skb) {
+			dev_kfree_skb(skb);
+		}
+	}
+	spin_lock_irqsave(&smap->spinlock, flags);
+	if (tx_re_q || smap->txqueue.qlen > 0)
+		retval = -EAGAIN;
+	else
+		retval = 0;
+	spin_unlock_irqrestore(&smap->spinlock, flags);
+	return(retval);
 }
 
 /*--------------------------------------------------------------------------*/
 
 static void
-smap_tx_intr(struct device *net_dev, u_int16_t intstat)
+smap_tx_intr(struct net_device *net_dev)
 {
 	struct smap_chan *smap = net_dev->priv;
 	volatile struct smapbd *txbd;
 	int txlen, error;
 	u_int16_t txstat;
+	unsigned long flags;
 
 	txbd = &smap->txbd[smap->txbdi];
 	txstat = txbd->ctrl_stat;
@@ -205,10 +385,7 @@ smap_tx_intr(struct device *net_dev, u_int16_t intstat)
 					txbd->length,txbd->pointer);
 		}
 		/* txlen is multiple of 4 */
-		if ((txbd->length%4) == 0)
-			txlen = txbd->length;
-		else
-			txlen = txbd->length + (4 - (txbd->length%4));
+		txlen = (txbd->length + 3) & ~3;
 		smap->txfreebufsize += txlen;
 
 		error = 0;
@@ -281,14 +458,14 @@ smap_tx_intr(struct device *net_dev, u_int16_t intstat)
 
 		smap->txbdusedcnt--;
 
-		/* clear txbd */
+#if 0
+		spin_lock_irqsave(&smap->spinlock, flags);
+		/* renew txbd */
 		txbd->length = 0;
 		txbd->pointer = 0;
 		txbd->ctrl_stat = 0;
-
-		/* for next packet */
-		clear_bit(0, (void *)&net_dev->tbusy);
-		mark_bh(NET_BH);
+		spin_unlock_irqrestore(&smap->spinlock, flags);
+#endif
 
 		/* renew buffer descriptor */
 		SMAP_BD_NEXT(smap->txbdi);
@@ -296,172 +473,299 @@ smap_tx_intr(struct device *net_dev, u_int16_t intstat)
 		txstat = txbd->ctrl_stat;
 	}
 
+	if (smap->flags & SMAP_F_OPENED) {
+		netif_wake_queue(net_dev);
+	}
+
+	spin_lock_irqsave(&smap->spinlock, flags);
+	smap->txicnt--;
+	spin_unlock_irqrestore(&smap->spinlock, flags);
 	return;
 }
 
 static void
-smap_rx_intr(struct device *net_dev, u_int16_t intstat)
+smap_rx_intr(struct net_device *net_dev)
 {
 	struct smap_chan *smap = net_dev->priv;
 	volatile struct smapbd *rxbd;
 	u_int16_t rxstat;
+	int pkt_err, pioflag;
+	int pkt_len;
 	int i, rxlen;
 	u_int32_t *datap;
 	struct sk_buff *skb;
-	int pkt_len = 0;
-	int end, pkt_err;
-	int rx_pkt_cnt = 0;
+	u_int8_t *rxbp;
+	int l_rxbdi;
+	int validrcvpkt, rcvpkt;
+	struct completion compl;
+	unsigned long flags;
 
-	rxbd = &smap->rxbd[smap->rxbdi];
-	rxstat = rxbd->ctrl_stat;
+	pkt_err = pioflag = CLEAR;
+	validrcvpkt = rcvpkt = 0;
+	smap->rxdma_request.size = 0;
 
-	while ((rxstat & SMAP_BD_RX_EMPTY) == 0) {
-		end = CLEAR;
-		pkt_err = CLEAR;
+	l_rxbdi = smap->rxbdi;
+
+	for (i = 0; i < SMAP_DMA_ENTRIES; i++) {
+		rxbd = &smap->rxbd[l_rxbdi];
+		rxstat = rxbd->ctrl_stat;
+
+		if (rxstat & SMAP_BD_RX_EMPTY)
+			break;
+
+		if (((smap->flags & SMAP_F_DMA_RX_ENABLE) == 0) && (i > 0))
+			break;
 
 		if (rxstat & 0x7FFF) {
 			if (rxstat & SMAP_BD_RX_OVERRUN) {
 				if (smap->flags & SMAP_F_PRINT_MSG) {
-					printk("%s:rx intr: overrun\n", net_dev->name);
+					printk("%s:rx intr(%d): overrun\n", net_dev->name, i);
 				}
 			}
 			if (rxstat & SMAP_BD_RX_PFRM) {
 				if (smap->flags & SMAP_F_PRINT_MSG) {
-					printk("%s:rx intr: pause frame\n", net_dev->name);
+					printk("%s:rx intr(%d): pause frame\n", net_dev->name, i);
 				}
 			}
 			if (rxstat & SMAP_BD_RX_BADFRM) {
 				if (smap->flags & SMAP_F_PRINT_MSG) {
-					printk("%s:rx intr: bad frame\n", net_dev->name);
+					printk("%s:rx intr(%d): bad frame\n", net_dev->name, i);
 				}
 			}
 			if (rxstat & SMAP_BD_RX_RUNTFRM) {
 				if (smap->flags & SMAP_F_PRINT_MSG) {
-					printk("%s:rx intr: runt frame\n", net_dev->name);
+					printk("%s:rx intr(%d): runt frame\n", net_dev->name, i);
 				}
 			}
 			if (rxstat & SMAP_BD_RX_SHORTEVNT) {
 				if (smap->flags & SMAP_F_PRINT_MSG) {
-					printk("%s:rx intr: short event\n", net_dev->name);
+					printk("%s:rx intr(%d): short event\n", net_dev->name, i);
 				}
 			}
 			if (rxstat & SMAP_BD_RX_ALIGNERR) {
 				if (smap->flags & SMAP_F_PRINT_MSG) {
-					printk("%s:rx intr: align error\n", net_dev->name);
+					printk("%s:rx intr(%d): align error\n", net_dev->name, i);
 				}
 			}
 			if (rxstat & SMAP_BD_RX_BADFCS) {
 				if (smap->flags & SMAP_F_PRINT_MSG) {
-					printk("%s:rx intr: bad FCS\n", net_dev->name);
+					printk("%s:rx intr(%d): bad FCS\n", net_dev->name, i);
 				}
 			}
 			if (rxstat & SMAP_BD_RX_FRMTOOLONG) {
 				if (smap->flags & SMAP_F_PRINT_MSG) {
-					printk("%s:rx intr: frame too long\n", net_dev->name);
+					printk("%s:rx intr(%d): frame too long\n", net_dev->name, i);
 				}
 			}
 			if (rxstat & SMAP_BD_RX_OUTRANGE) {
 				if (smap->flags & SMAP_F_PRINT_MSG) {
-					printk("%s:rx intr: out range error\n", net_dev->name);
+					printk("%s:rx intr(%d): out range error\n", net_dev->name, i);
 				}
 			}
 			if (rxstat & SMAP_BD_RX_INRANGE) {
 				if (smap->flags & SMAP_F_PRINT_MSG) {
-					printk("%s:rx intr: in range error\n", net_dev->name);
+					printk("%s:rx intr(%d): in range error\n", net_dev->name, i);
 				}
 			}
 			if (smap->flags & SMAP_F_PRINT_MSG) {
-				printk("%s:Rx intr: [%d]=stat(0x%04x, 0x%04x), len(%d, 0x%04x), ptr(0x%04x)\n", net_dev->name, smap->rxbdi, rxstat,rxbd->ctrl_stat,rxbd->length,rxbd->length,rxbd->pointer);
-			}
-			pkt_err = SET;
-			goto next;
+				printk("%s:Rx intr(%d): [%d]=stat(0x%04x, 0x%04x), len(%d, 0x%04x), ptr(0x%04x)\n", net_dev->name, i, l_rxbdi, rxstat,rxbd->ctrl_stat,rxbd->length,rxbd->length,rxbd->pointer);
+			} 
+			pkt_err |= (1 << i);
+			break;
 		}
 
 		pkt_len = rxbd->length;
 
 		if ((pkt_len < SMAP_RXMINSIZE) || (pkt_len > SMAP_RXMAXSIZE)) {
 			if (smap->flags & SMAP_F_PRINT_MSG) {
-				printk("%s:rx intr: packet length error (%d)\n",
-							net_dev->name, pkt_len);
+				printk("%s:rx intr(%d): packet length error (%d)\n", net_dev->name, i, pkt_len);
 			}
-			pkt_err = SET;
-			goto next;
+			pkt_err |= (1 << i);
+			break;
 		}
 
 		/* rxlen is multiple of 4 */
-		if ((pkt_len%4) == 0)
-			rxlen = pkt_len;
-		else
-			rxlen = pkt_len + (4 - (pkt_len%4));
+		rxlen = (pkt_len + 3) & ~3;
 
+		if (smap->flags & SMAP_F_DMA_RX_ENABLE) {
+			smap->rxdma_request.sdd[i].i_addr =
+			  (unsigned int)(smap->rxdma_ibuf+smap->rxdma_request.size);
+		} else {
+			smap->rxdma_request.sdd[i].i_addr = 0;
+		}
+		smap->rxdma_request.sdd[i].f_addr =
+					(unsigned int)(rxbd->pointer&0x3FFC);
+		smap->rxdma_request.sdd[i].size = rxlen;
+		smap->rxdma_request.sdd[i].sdd_misc = pkt_len;
+		smap->rxdma_request.size += rxlen;
+
+		SMAP_BD_NEXT(l_rxbdi);
+	}
+	validrcvpkt = rcvpkt = i;
+	if (pkt_err)
+		rcvpkt++;
+
+	if (validrcvpkt == 0)
+		goto end;
+
+	if (smap->flags & SMAP_F_DMA_RX_ENABLE) {
+		init_completion(&compl);
+		ps2sif_writebackdcache((void *)smap->rxdma_ibuf,
+						smap->rxdma_request.size);
+		smap->rxdma_request.command =
+				smap->rxdma_request.sdd[0].f_addr;	/*XXX*/
+		smap->rxdma_request.devctrl = 0;
+		smap->rxdma_request.count = validrcvpkt;
+		smap->dma_result = 0;
+
+		if (ps2sif_callrpc(&smap->cd_smap_rx,SIFNUM_SmapDmaRead,
+				SIF_RPCM_NOWAIT,
+				(void *)&smap->rxdma_request,
+				sizeof(int) * 4,
+				&smap->dma_result, sizeof(u_int32_t),
+				(ps2sif_endfunc_t)smap_rpcend_notify,
+				(void *)&compl) != 0) {
+			if (smap->flags & SMAP_F_PRINT_MSG) {
+				printk("%s:rx intr: callrpc failed, do pio to receive this packet.\n", net_dev->name);
+			}
+			goto smappiorecv;
+		}
+		wait_for_completion(&compl);
+		if (smap->dma_result != 0) {
+			printk("%s: recv: dma break (%d)\n",
+					net_dev->name,smap->dma_result);
+			goto end;
+		}
+
+	} else {
+smappiorecv:
+		spin_lock_irqsave(&smap->spinlock, flags);
 		/* recv from FIFO to memory */
-		smap->rxbrp = rxbd->pointer;
-		SMAPREG16(smap,SMAP_RXFIFO_RD_PTR) = (smap->rxbrp & 0x3FFC);
-
+		SMAPREG16(smap,SMAP_RXFIFO_RD_PTR) =
+			(u_int16_t)smap->rxdma_request.sdd[0].f_addr;
 		datap = (u_int32_t *)smap->rxbuf;
+		rxlen = smap->rxdma_request.sdd[0].size;
 		for (i = 0; i < rxlen; i += 4) {	/* FIFO -> memory */
 			*datap++ = SMAPREG32(smap,SMAP_RXFIFO_DATA);
 		}
-
-		if (smap->flags & SMAP_F_PRINT_PKT) {
+		spin_unlock_irqrestore(&smap->spinlock, flags);
+		pkt_err = CLEAR;
+		pioflag = SET;
+		validrcvpkt = rcvpkt = 1;
+	}
+	if (smap->flags & SMAP_F_PRINT_PKT) {
+		l_rxbdi = smap->rxbdi;
+		for (i = 0; i < validrcvpkt; i++) {
+			rxbd = &smap->rxbd[l_rxbdi];
 			printk("%s: rx: fifo->mem done,"
 				"[%d]=stat=0x%04x,len=%d,ptr=0x%04x\n",
-					net_dev->name,smap->rxbdi,rxstat,
-					rxbd->length,rxbd->pointer);
-			smap_dump_packet(smap, smap->rxbuf,
-				(rxbd->length < 60) ? rxbd->length : 60);
+				net_dev->name,l_rxbdi,rxbd->ctrl_stat,
+				rxbd->length,rxbd->pointer);
+			if (pioflag) {
+				rxbp = smap->rxbuf;
+			} else {
+				rxbp = (u_int8_t *)(smap->rxdma_request.sdd[i].i_addr);
+			}
+			smap_dump_packet(smap, rxbp, (rxbd->length < 60) ? rxbd->length : 60);
+			SMAP_BD_NEXT(l_rxbdi);
 		}
+	}
+#if 1	/*XXX*//* it may be able to delete this clause if 2.4 */
+	{
+	/*
+	 * eth_copy_and_sum() expects that ETH_P_IP packet has
+	 * 34 or more bytes in "length" argument unconditionally.
+	 */
+		for (i = 0; i < rcvpkt; i++) {
+			struct ethhdr *eth;
+			if (pkt_err & (1 << i))
+				continue;
+			if (pioflag) {
+				rxbp = smap->rxbuf;
+			} else {
+				rxbp = (u_int8_t *)(smap->rxdma_request.sdd[i].i_addr);
+			}
+			eth = (struct ethhdr *)rxbp;
+			pkt_len = smap->rxdma_request.sdd[i].sdd_misc;
+			if ( (eth->h_proto == htons(ETH_P_IP)) &&
+						(pkt_len < 14 + 20) ) {
+				if (smap->flags & SMAP_F_PRINT_MSG) {
+					printk("%s:rx intr(%d): IP packet len(%d) error\n",
+						net_dev->name, i, pkt_len);
+				}
+				pkt_err |= (1 << i);
+			}
+		}
+	}
+#endif
+	for (i = 0; i < rcvpkt; i++) {
+		if (pkt_err & (1 << i))
+			continue;
+		if (pioflag) {
+			rxbp = smap->rxbuf;
+		} else {
+			rxbp = (u_int8_t *)(smap->rxdma_request.sdd[i].i_addr);
+		}
+		pkt_len = smap->rxdma_request.sdd[i].sdd_misc;
+
 		skb = dev_alloc_skb(pkt_len + 2);
 		if (skb == NULL) {
-			printk("%s:rx intr: skb alloc error\n",net_dev->name);
-			end = SET;
-			goto next;
+			printk("%s:rx intr(%d): skb alloc error\n",
+						net_dev->name, i);
+			break;
 		}
 		skb_reserve(skb, 2);	/* 16 byte align the data fields */
 #if 1
-		eth_copy_and_sum(skb, smap->rxbuf, pkt_len, 0);
+		eth_copy_and_sum(skb, rxbp, pkt_len, 0);
 		skb_put(skb, pkt_len);
 #else
-		memcpy(skb_put(skb, pkt_len), smap->rxbuf, pkt_len);
+		memcpy(skb_put(skb, pkt_len), rxbp, pkt_len);
 #endif
 		skb->dev = net_dev;
 		skb->protocol = eth_type_trans(skb, net_dev);
 		net_dev->last_rx = jiffies;
 		netif_rx(skb);
-next:
-		SMAPREG8(smap,SMAP_RXFIFO_FRAME_DEC) = 1;
-		rx_pkt_cnt++;
+	}
 
-		if (pkt_err == 0) {
-			smap->net_stats.rx_packets++;
-			smap->net_stats.rx_bytes += pkt_len;
-		} else {
+end:
+	spin_lock_irqsave(&smap->spinlock, flags);
+	rxbd = &smap->rxbd[smap->rxbdi];
+	for (i = 0; i < rcvpkt; i++) {
+		SMAPREG8(smap,SMAP_RXFIFO_FRAME_DEC) = 1;
+
+		if (pkt_err & (1 << i)) {
 			smap->net_stats.rx_errors++;
+		} else {
+			smap->net_stats.rx_packets++;
+			smap->net_stats.rx_bytes += smap->rxdma_request.sdd[i].sdd_misc;
 		}
 
-		/* clear rxbd */
+		/* renew rxbd */
+#if 0
 		rxbd->length = 0;
 		rxbd->pointer = 0;
+#endif
 		rxbd->ctrl_stat = SMAP_BD_RX_EMPTY;
 
 		/* renew buffer descriptor */
 		SMAP_BD_NEXT(smap->rxbdi);
 		rxbd = &smap->rxbd[smap->rxbdi];
-		rxstat = rxbd->ctrl_stat;
-
-		if (end)
-			break;
 	}
-	if ((smap->flags & SMAP_F_RXDNV_DISABLE) && (rx_pkt_cnt > 0)) {
+
+	if ((smap->flags & SMAP_F_RXDNV_DISABLE) && (rcvpkt > 0)) {
 		smap->flags &= ~SMAP_F_RXDNV_DISABLE;
 		SMAPREG16(smap,SMAP_INTR_ENABLE) |= INTR_RXDNV;
+		SMAPREG16(smap,SMAP_INTR_CLR) = INTR_RXDNV;
 	}
+
+	smap->rxicnt--;
+	spin_unlock_irqrestore(&smap->spinlock, flags);
 
 	return;
 }
 
 static void
-smap_emac3_intr(struct device *net_dev)
+smap_emac3_intr(struct net_device *net_dev)
 {
 	struct smap_chan *smap = net_dev->priv;
 	u_int32_t stat, ena;
@@ -571,13 +875,12 @@ smap_emac3_intr(struct device *net_dev)
 static void
 smap_interrupt(int irq, void *dev_id, struct pt_regs *pt_regs)
 {
-	struct device *net_dev = (struct device *)dev_id;
+	struct net_device *net_dev = (struct net_device *)dev_id;
 	struct smap_chan *smap = net_dev->priv;
 	unsigned long flags;
 	u_int16_t stat, ena;
 
-	save_flags(flags); cli();
-	net_dev->interrupt = 1;
+	spin_lock_irqsave(&smap->spinlock, flags);
 
 	stat = SMAPREG16(smap,SMAP_INTR_STAT) & INTR_BITMSK;
 	ena =  SMAPREG16(smap,SMAP_INTR_ENABLE) & INTR_BITMSK;
@@ -592,7 +895,8 @@ smap_interrupt(int irq, void *dev_id, struct pt_regs *pt_regs)
 		/* clear interrupt */
 		SMAPREG16(smap,SMAP_INTR_CLR) = INTR_TXDNV;
 
-		printk("%s: intr: TX desc not valid\n",net_dev->name);
+		smap->txicnt++;
+		wake_up_interruptible(&smap->wait_smaprun);
 		EMAC3REG_WRITE(smap, SMAP_EMAC3_INTR_STAT, E3_DEAD_ALL);
 	}
 	if (stat & INTR_RXDNV) {
@@ -602,33 +906,37 @@ smap_interrupt(int irq, void *dev_id, struct pt_regs *pt_regs)
 		/* clear interrupt */
 		SMAPREG16(smap,SMAP_INTR_CLR) = INTR_RXDNV;
 
-		printk("%s: intr: RX desc not valid\n",net_dev->name);
-		(void)smap_rx_intr(net_dev, stat & INTR_RXDNV);
+		if (smap->flags & SMAP_F_PRINT_MSG) {
+			printk("%s: intr: RX desc not valid\n",net_dev->name);
+		}
+		smap->rxicnt++;
+		wake_up_interruptible(&smap->wait_smaprun);
 	}
 	if (stat & INTR_TXEND) {
 		SMAPREG16(smap,SMAP_INTR_CLR) = INTR_TXEND;
 		/* workaround for race condition of TxEND/RxEND */
 		if (SMAPREG8(smap,SMAP_RXFIFO_FRAME_CNT) > 0) {
-			stat |= INTR_RXEND;
+			smap->rxicnt++;
 		}
-		(void)smap_tx_intr(net_dev, stat & INTR_TXEND);
+		smap->txicnt++;
+		wake_up_interruptible(&smap->wait_smaprun);
 	}
 	if (stat & INTR_RXEND) {
 		SMAPREG16(smap,SMAP_INTR_CLR) = INTR_RXEND;
-		(void)smap_rx_intr(net_dev, stat & INTR_RXEND);
 		/* workaround for race condition of TxEND/RxEND */
 		if ((smap->txbdusedcnt > 0) &&
 		    (smap->txbdusedcnt > SMAPREG8(smap,SMAP_TXFIFO_FRAME_CNT))
 		   ) {
-			(void)smap_tx_intr(net_dev, INTR_TXEND);
+			smap->txicnt++;
 		}
+		smap->rxicnt++;
+		wake_up_interruptible(&smap->wait_smaprun);
 	}
 	if (stat & INTR_EMAC3) {
 		(void)smap_emac3_intr(net_dev);
 	}
 end:
-	net_dev->interrupt = 0;
-	restore_flags(flags);
+	spin_unlock_irqrestore(&smap->spinlock, flags);
 	return;
 }
 
@@ -679,7 +987,7 @@ smap_calc_crc32(struct smap_chan *smap, u_int8_t *addr)
 static int
 smap_store_new_mc_list(struct smap_chan *smap)
 {
-	struct device *net_dev = smap->net_dev;
+	struct net_device *net_dev = smap->net_dev;
 	struct dev_mc_list *mcp;
 	int idx, reg, bit, sethtbl = 0;
 	u_int32_t val[4];
@@ -716,7 +1024,7 @@ smap_store_new_mc_list(struct smap_chan *smap)
 }
 
 static void
-smap_multicast_list(struct device *net_dev)
+smap_multicast_list(struct net_device *net_dev)
 {
 	struct smap_chan *smap = net_dev->priv;
 	u_int32_t e3v;
@@ -752,7 +1060,7 @@ smap_multicast_list(struct device *net_dev)
 /*--------------------------------------------------------------------------*/
 
 static struct net_device_stats *
-smap_get_stats(struct device *net_dev)
+smap_get_stats(struct net_device *net_dev)
 {
 	struct smap_chan *smap = net_dev->priv;
 
@@ -760,7 +1068,7 @@ smap_get_stats(struct device *net_dev)
 }
 
 static int
-smap_open(struct device *net_dev)
+smap_open(struct net_device *net_dev)
 {
 	struct smap_chan *smap = net_dev->priv;
 	int r;
@@ -769,7 +1077,7 @@ smap_open(struct device *net_dev)
 		printk("%s: PlayStation 2 SMAP open\n", net_dev->name);
 	}
 
-	for (r = 16 * 5; r; r--) {
+	for (r = 22 * 5; r; r--) {
 		if ( (smap->flags & SMAP_F_LINKVALID) &&
 		     (smap->flags & SMAP_F_INITDONE) )
 			break;
@@ -806,16 +1114,15 @@ smap_open(struct device *net_dev)
 		}
 	}
 
+	(void)smap_skb_queue_init(smap, &smap->txqueue);
+	smap->txicnt = smap->rxicnt = 0;
+
 	(void)smap_clear_all_interrupt(smap);
 	(void)smap_interrupt_XXable(smap, ENABLE);
 
 	(void)smap_txrx_XXable(smap, ENABLE);
 
-	net_dev->interrupt = 0;
-	net_dev->start = 1;
-	net_dev->tbusy = 0;
-
-	MOD_INC_USE_COUNT;
+	netif_start_queue(net_dev);
 
 	smap->flags |= SMAP_F_OPENED;
 
@@ -823,11 +1130,11 @@ smap_open(struct device *net_dev)
 }
 
 static int
-smap_close(struct device *net_dev)
+smap_close(struct net_device *net_dev)
 {
 	struct smap_chan *smap = net_dev->priv;
-	u_int32_t txmode0;
-	int i;
+	unsigned long flags;
+	struct completion compl;
 
 	if (smap->flags & SMAP_F_PRINT_MSG) {
 		printk("%s: PlayStation 2 SMAP close\n", net_dev->name);
@@ -838,28 +1145,36 @@ smap_close(struct device *net_dev)
 		return(-EINVAL);
 	}
 
-	net_dev->start = 0;
-	net_dev->tbusy = 1;
+	spin_lock_irqsave(&smap->spinlock, flags);
+	smap->flags &= ~SMAP_F_OPENED;
 
-	/* confirm E3_TX_GNP_0 bit in TxMODE0 is inactivated */
-	i = 0;
-	do {
-		txmode0 = EMAC3REG_READ(smap, SMAP_EMAC3_TxMODE0);
-		if ( ((++i%SMAP_LOOP_COUNT) == 0) && (txmode0 & E3_TX_GNP_0) )
-			printk("%s: close: TxMAC is still running(%d,0x%08x)\n",
-				net_dev->name, i, txmode0);
-	} while (txmode0 & E3_TX_GNP_0);
+	if (smap->txqueue.qlen > 0) {
+		init_completion(&compl);
+		smap->tx_qpkt_compl = &compl;
+		wake_up_interruptible(&smap->wait_smaprun);
+		spin_unlock_irqrestore(&smap->spinlock, flags);
+
+		/* wait packet sending done */
+		wait_for_completion(&compl);
+		smap->tx_qpkt_compl = NULL;
+	} else {
+		spin_unlock_irqrestore(&smap->spinlock, flags);
+	}
+
+	netif_stop_queue(net_dev);
+
+	/* stop DMA */
+	(void)smap_dma_force_break(smap);
+
+	(void)smap_skb_queue_clear(smap, &smap->txqueue);
 
 	(void)smap_txrx_XXable(smap, DISABLE);
 
 	(void)smap_interrupt_XXable(smap, DISABLE);
 	(void)smap_clear_all_interrupt(smap);
+	smap->txicnt = smap->rxicnt = 0;
 
 	(void)free_irq(smap->irq, net_dev);
-
-	MOD_DEC_USE_COUNT;
-
-	smap->flags &= ~SMAP_F_OPENED;
 
 	return(0);	/* success */
 }
@@ -867,12 +1182,35 @@ smap_close(struct device *net_dev)
 /*--------------------------------------------------------------------------*/
 
 static int
-smap_ioctl(struct device *net_dev, struct ifreq *ifr, int cmd)
+smap_ioctl(struct net_device *net_dev, struct ifreq *ifr, int cmd)
 {
 	struct smap_chan *smap = net_dev->priv;
+	struct mii_ioctl_data *miidata =(struct mii_ioctl_data *)&ifr->ifr_data;
 	int retval = 0;
 
 	switch (cmd) {
+	case SIOCGMIIPHY:
+		miidata->phy_id = DsPHYTER_ADDRESS;
+		break;
+
+	case SIOCGMIIREG:
+		miidata->val_out = (u_short)smap_read_phy(smap,
+						miidata->phy_id & 0x1f,
+						miidata->reg_num & 0x1f);
+		break;
+
+#if 0
+	case SIOCSMIIREG:
+		if (!capable(CAP_NET_ADMIN)) {
+			printk("%s: SIOCSMIIREG: not available.\n", net_dev->name);
+			retval = -EPERM;
+			break;
+		}
+		(void)smap_write_phy(smap, miidata->phy_id & 0x1f,
+				miidata->reg_num & 0x1f, miidata->val_in);
+		break;
+#endif
+
 	case SMAP_IOC_PRTMODE:
 	{
 		u_int16_t phyval = 0;
@@ -884,22 +1222,36 @@ smap_ioctl(struct device *net_dev, struct ifreq *ifr, int cmd)
 		}
 
 		phyval = (u_int16_t)smap_read_phy(smap,
-					DsPHYTER_ADDRESS, DsPHYTER_PHYSTS);
+					DsPHYTER_ADDRESS, DsPHYTER_BMSR);
 		if (phyval == (u_int16_t)-1) {
 			printk("%s: read phy error\n", net_dev->name);
 			retval = -EBUSY;
 			break;
 		}
-		if (!(phyval & PHY_STS_LINK)) {
+		if (!(phyval & PHY_BMSR_LINK)) {
 			printk("%s: link not valid(0x%04x)\n",
 							net_dev->name, phyval);
 		} else {
+			u_int16_t anar = 0;
+			u_int16_t anlpar = 0;
+
+			anar = (u_int16_t)smap_read_phy(smap,
+					DsPHYTER_ADDRESS, DsPHYTER_ANAR);
+			anlpar = (u_int16_t)smap_read_phy(smap,
+					DsPHYTER_ADDRESS, DsPHYTER_ANLPAR);
+
+			smap->flags &= ~(SMAP_F_SPD_100M|SMAP_F_DUP_FULL);
+			if (anar & anlpar & (PHY_ANAR_100FD|PHY_ANAR_100HD))
+				smap->flags |= SMAP_F_SPD_100M;
+			if (anar & anlpar & (PHY_ANAR_100FD|PHY_ANAR_10FD))
+				smap->flags |= SMAP_F_DUP_FULL;
+
 			printk("%s: %s: speed=%s, dupmode=%s.\n",
 				net_dev->name,
-				(phyval & PHY_STS_ANCP) ?
+				(phyval & PHY_BMSR_ANCP) ?
 					"Auto-Negotiation" : "force mode",
-				(phyval & PHY_STS_10M) ? "10Mbps" : "100Mbps",
-				(phyval & PHY_STS_FDX) ? "FDX" : "HDX");
+				(smap->flags & SMAP_F_SPD_100M) ? "100Mbps" : "10Mbps",
+				(smap->flags & SMAP_F_DUP_FULL) ? "FDX" : "HDX");
 		}
 		(int)ifr->ifr_data = (int)phyval;
 	}
@@ -922,13 +1274,13 @@ smap_ioctl(struct device *net_dev, struct ifreq *ifr, int cmd)
 
 	case SMAP_IOC_DUMPPHYSTAT:
 		printk("%s: PHY ID1 = 0x%04x(0x%04x), ID2 = 0x%04x(0x%04x),"
-			" STAT = 0x%04x\n",
+			" BMSR = 0x%04x\n",
 			net_dev->name,
 			smap_read_phy(smap, DsPHYTER_ADDRESS,DsPHYTER_PHYIDR1),
 			PHY_IDR1_VAL,
 			smap_read_phy(smap, DsPHYTER_ADDRESS,DsPHYTER_PHYIDR2),
 			PHY_IDR2_VAL,
-			smap_read_phy(smap, DsPHYTER_ADDRESS,DsPHYTER_PHYSTS));
+			smap_read_phy(smap, DsPHYTER_ADDRESS,DsPHYTER_BMSR));
 		break;
 
 	case SMAP_IOC_PRINT_MSG:
@@ -962,6 +1314,80 @@ smap_ioctl(struct device *net_dev, struct ifreq *ifr, int cmd)
 
 	return(retval);
 }
+
+#ifdef HAVE_TX_TIMEOUT
+static void
+smap_tx_timeout(struct net_device *net_dev)
+{
+	struct smap_chan *smap = net_dev->priv;
+
+#if 0
+	/* this entry point function is called when queue is stopped. */
+	netif_stop_queue(net_dev);
+#endif
+	wake_up_interruptible(&smap->wait_timeout);
+
+	return;
+}
+
+static int
+smap_timeout_thread(void *arg)
+{
+	struct smap_chan *smap = (struct smap_chan *)arg;
+	struct net_device *net_dev = (struct net_device *)smap->net_dev;
+	unsigned long flags;
+
+	spin_lock_irqsave(&current->sigmask_lock, flags);
+	siginitsetinv(&current->blocked,
+			sigmask(SIGKILL)|sigmask(SIGINT)|sigmask(SIGTERM));
+	recalc_sigpending(current);
+	spin_unlock_irqrestore(&current->sigmask_lock, flags);
+
+	lock_kernel();
+	daemonize();
+	sprintf(current->comm, "smap timeout");
+	unlock_kernel();
+
+	smap->timeout_task = current;
+
+	while(1) {
+		interruptible_sleep_on(&smap->wait_timeout);
+		if (signal_pending(current))
+			break;
+
+		printk("%s: tx timeout ticks = %ld\n",
+		       net_dev->name, jiffies - net_dev->trans_start);
+
+#if 1
+		/* for confirmation */
+		netif_stop_queue(net_dev);
+#endif
+		smap->flags &= ~(SMAP_F_LINKESTABLISH|SMAP_F_LINKVALID);
+		netif_carrier_off(net_dev);
+		(void)smap_dma_force_break(smap);
+		(void)smap_reset(smap, RESET_INIT);
+		(void)smap_txrx_XXable(smap, DISABLE);
+		netif_carrier_on(net_dev);
+		(void)smap_txbd_init(smap);
+		(void)smap_rxbd_init(smap);
+		(void)smap_clear_all_interrupt(smap);
+		(void)smap_interrupt_XXable(smap, ENABLE);
+		(void)smap_txrx_XXable(smap, ENABLE);
+		(void)smap_multicast_list(smap->net_dev);
+
+		net_dev->trans_start = jiffies;		/* save new timestamp */
+		smap->net_stats.tx_errors++;
+		netif_wake_queue(net_dev);
+	}
+
+	smap->timeout_task = NULL;
+	if (smap->timeout_compl != NULL)
+		complete(smap->timeout_compl);/* notify that we've exited */
+
+	return(0);
+}
+#endif /* HAVE_TX_TIMEOUT */
+
 /*--------------------------------------------------------------------------*/
 
 static void
@@ -1023,8 +1449,10 @@ static void
 smap_txbd_init(struct smap_chan *smap)
 {
 	int i;
+	unsigned long flags;
 	volatile struct smapbd *bd = smap->txbd;
 
+	spin_lock_irqsave(&smap->spinlock, flags);
 	smap->txfreebufsize = SMAP_TXBUFSIZE;
 	smap->txbwp = SMAP_TXBUFBASE;
 	smap->txbds = smap->txbdi = smap->txbdusedcnt = 0;
@@ -1034,6 +1462,7 @@ smap_txbd_init(struct smap_chan *smap)
 		bd->length = 0;
 		bd->pointer = 0;
 	}
+	spin_unlock_irqrestore(&smap->spinlock, flags);
 	return;
 }
 
@@ -1041,8 +1470,10 @@ static void
 smap_rxbd_init(struct smap_chan *smap)
 {
 	int i;
+	unsigned long flags;
 	volatile struct smapbd *bd = smap->rxbd;
 
+	spin_lock_irqsave(&smap->spinlock, flags);
 	smap->rxbrp = SMAP_RXBUFBASE;
 	smap->rxbdi = 0;
 	for (i = 0; i < SMAP_BD_MAX_ENTRY; i++, bd++) {
@@ -1051,6 +1482,7 @@ smap_rxbd_init(struct smap_chan *smap)
 		bd->length = 0;
 		bd->pointer = 0;
 	}
+	spin_unlock_irqrestore(&smap->spinlock, flags);
 	return;
 }
 
@@ -1138,7 +1570,7 @@ static int
 smap_fifo_reset(struct smap_chan *smap)
 {
 	int i, retval = 0;
-	struct device *net_dev = smap->net_dev;
+	struct net_device *net_dev = smap->net_dev;
 
 	/* reset TX FIFO */
 	SMAPREG8(smap,SMAP_TXFIFO_CTRL) = TXFIFO_RESET;
@@ -1242,16 +1674,11 @@ smap_emac3_set_defvalue(struct smap_chan *smap)
 static void
 smap_emac3_init(struct smap_chan *smap, int reset_only)
 {
-	u_int32_t e3v;
-
 	/* reset emac3 */
 	(void)smap_emac3_soft_reset(smap);
 
 	/* EMAC3 operating MODE */
-	e3v = (E3_FDX_ENABLE|E3_IGNORE_SQE|E3_MEDIA_100M|
-			E3_RXFIFO_2K|E3_TXFIFO_1K|
-			E3_TXREQ0_SINGLE|E3_TXREQ1_SINGLE);
-	EMAC3REG_WRITE(smap, SMAP_EMAC3_MODE1, e3v);
+	EMAC3REG_WRITE(smap, SMAP_EMAC3_MODE1, SMAP_EMAC3_MODE1_DEF);
 
 	/* phy init */
 	if (smap_phy_init(smap, reset_only) < 0) {
@@ -1297,7 +1724,6 @@ smap_phy_init(struct smap_chan *smap, int reset_only)
 	/* auto-negotiation */
 	val = smap_auto_negotiation(smap, ENABLE);
 	if (val == 0) {
-		/* wait 1 second ?? probably need not */
 		smap->flags |= SMAP_F_LINKESTABLISH;
 		(void)smap_phy_set_dsp(smap);
 		return(0);	/* auto-negotiation is succeeded */
@@ -1368,6 +1794,7 @@ smap_confirm_auto_negotiation(struct smap_chan *smap)
 {
 	int i;
 	u_int16_t phyval = 0;
+	u_int16_t anar = 0, anlpar = 0;
 	u_int32_t e3v;
 
 	for (i = SMAP_AUTONEGO_TIMEOUT; i; i--) {
@@ -1384,39 +1811,53 @@ smap_confirm_auto_negotiation(struct smap_chan *smap)
 		return(-1);
 	}
 
+	/* auto negotiation completed. */
+	for (i = 3; i; i--) {
+		/* it needs to wait 3 seconds. */
+		interruptible_sleep_on_timeout(&smap->wait_linknego, HZ);
+	}
+
 	/* confirm speed & duplex mode */
 	for (i = SMAP_LOOP_COUNT; i; i--) {
 		phyval = (u_int16_t)smap_read_phy(smap,
-					DsPHYTER_ADDRESS, DsPHYTER_PHYSTS);
-		if ((phyval & PHY_STS_ANCP) && (phyval & PHY_STS_LINK))
+					DsPHYTER_ADDRESS, DsPHYTER_BMSR);
+		if ((phyval & PHY_BMSR_ANCP) && (phyval & PHY_BMSR_LINK))
 			break;
 		udelay(1000);
 	}
 	if (i == 0) {	/* error */
-		printk("%s: Auto-negotiation error?? (PHYSTS=%x)\n",
+		printk("%s: Auto-negotiation error?? (BMSR=%x)\n",
 					smap->net_dev->name, phyval);
 		return(-2);
 	}
 
+	anar = (u_int16_t)smap_read_phy(smap,
+			DsPHYTER_ADDRESS, DsPHYTER_ANAR);
+	anlpar = (u_int16_t)smap_read_phy(smap,
+			DsPHYTER_ADDRESS, DsPHYTER_ANLPAR);
+	smap->flags &= ~(SMAP_F_SPD_100M|SMAP_F_DUP_FULL);
+	if (anar & anlpar & (PHY_ANAR_100FD|PHY_ANAR_100HD))
+		smap->flags |= SMAP_F_SPD_100M;
+	if (anar & anlpar & (PHY_ANAR_100FD|PHY_ANAR_10FD))
+		smap->flags |= SMAP_F_DUP_FULL;
+
 	printk("%s: Auto-negotiation complete. %s %s duplex mode.\n",
-				smap->net_dev->name,
-				(phyval & PHY_STS_10M) ? "10Mbps" : "100Mbps",
-				(phyval & PHY_STS_FDX) ? "Full" : "Half");
+			smap->net_dev->name,
+			(smap->flags & SMAP_F_SPD_100M) ? "100Mbps" : "10Mbps",
+			(smap->flags & SMAP_F_DUP_FULL) ? "Full" : "Half");
 	e3v = EMAC3REG_READ(smap, SMAP_EMAC3_MODE1);
-	if (phyval & PHY_STS_FDX) {
+	if (smap->flags & SMAP_F_DUP_FULL) {
 		/* Full duplex mode */
 		e3v |= (E3_FDX_ENABLE|E3_FLOWCTRL_ENABLE|E3_ALLOW_PF);
 	} else {
 		/* Half duplex mode */
 		e3v &= ~(E3_FDX_ENABLE|E3_FLOWCTRL_ENABLE|E3_ALLOW_PF);
-		if (phyval & PHY_STS_10M)
-			e3v &= ~E3_IGNORE_SQE;
 	}
 	e3v &= ~E3_MEDIA_MSK;
-	if (phyval & PHY_STS_10M)
-		e3v |= E3_MEDIA_10M;
-	else
+	if (smap->flags & SMAP_F_SPD_100M)
 		e3v |= E3_MEDIA_100M;
+	else
+		e3v |= E3_MEDIA_10M;
 	EMAC3REG_WRITE(smap, SMAP_EMAC3_MODE1, e3v);
 
 	return(0);
@@ -1481,7 +1922,6 @@ validlink:
 			e3v |= E3_MEDIA_100M;
 		} else if (smap->flags & SMAP_F_CHECK_FORCE10M) {
 			printk("%s: 10Mbps Half duplex mode\n", smap->net_dev->name);
-			e3v &= ~E3_IGNORE_SQE;
 			e3v |= E3_MEDIA_10M;
 		}
 		EMAC3REG_WRITE(smap, SMAP_EMAC3_MODE1, e3v);
@@ -1497,8 +1937,8 @@ validlink:
 	} else if (smap->flags & SMAP_F_CHECK_FORCE10M) {
 		smap->flags &= ~SMAP_F_CHECK_FORCE10M;
 		phyval = (u_int16_t)smap_read_phy(smap,
-				DsPHYTER_ADDRESS, DsPHYTER_PHYSTS);
-		if (phyval & PHY_STS_LINK) {
+				DsPHYTER_ADDRESS, DsPHYTER_BMSR);
+		if (phyval & PHY_BMSR_LINK) {
 			/* valid link */
 			smap->flags |= SMAP_F_CHECK_FORCE10M;
 			goto validlink;
@@ -1511,10 +1951,13 @@ validlink:
 	return;
 }
 
+static int smap_phy_fcscr_threshold = PHY_FCSCR_THRESHOLD;
+MODULE_PARM(smap_phy_fcscr_threshold, "i");
+
 static void
 smap_phy_set_dsp(struct smap_chan *smap)
 {
-	u_int16_t id1, id2, phyval;
+	u_int16_t id1, id2, phyval, recr, fcscr;
 
 	if (!(smap->flags & SMAP_F_LINKESTABLISH))  /* link not established */
 		return;
@@ -1532,6 +1975,27 @@ smap_phy_set_dsp(struct smap_chan *smap)
 
 	if (smap->flags & SMAP_F_LINKVALID)
 		return;
+
+{
+	recr = (u_int16_t)smap_read_phy(smap, DsPHYTER_ADDRESS,
+							DsPHYTER_RECR);
+	fcscr = (u_int16_t)smap_read_phy(smap, DsPHYTER_ADDRESS,
+							DsPHYTER_FCSCR);
+	interruptible_sleep_on_timeout(&smap->wait_linknego, HZ/2);
+	recr = (u_int16_t)smap_read_phy(smap, DsPHYTER_ADDRESS,
+							DsPHYTER_RECR);
+	fcscr = (u_int16_t)smap_read_phy(smap, DsPHYTER_ADDRESS,
+							DsPHYTER_FCSCR);
+	if ((recr > 0) || (fcscr > smap_phy_fcscr_threshold)) {
+		printk("%s: detect REL(%d) or FCSL(%d). force 10M HDX mode.\n",
+			smap->net_dev->name, recr, fcscr);
+		/* EMAC3 default operating MODE */
+		EMAC3REG_WRITE(smap, SMAP_EMAC3_MODE1, SMAP_EMAC3_MODE1_DEF);
+		smap->flags &= ~(SMAP_F_LINKESTABLISH|SMAP_F_LINKVALID);
+		(void)smap_force_spd_10M(smap);
+		return;
+	}
+}
 
 	if ((id2&PHY_IDR2_REV_MSK) == 0x0) {
 		smap_write_phy(smap, DsPHYTER_ADDRESS, 0x13, 0x0001);
@@ -1689,21 +2153,21 @@ smap_eeprom_read(struct smap_chan *smap, u_int8_t addr, u_int16_t *datap, int n)
 {
 	unsigned long flags;
 
-	save_flags(flags); cli();
+	spin_lock_irqsave(&smap->spinlock, flags);
 	smap_eeprom_exec_read(smap, addr, datap, n);
-	restore_flags(flags);
+	spin_unlock_irqrestore(&smap->spinlock, flags);
 }
 
 /*--------------------------------------------------------------------------*/
 
 static void
-smap_print_mac_address(struct smap_chan *smap)
+smap_print_mac_address(struct smap_chan *smap, u_int8_t *addr)
 {
 	int i;
 
 	printk("%s: MAC address ", smap->net_dev->name);
 	for (i = 0; i < 6; i++) {
-		printk("%02x", smap->hwaddr[i]);
+		printk("%02x", addr[i]);
 		if (i != 5)
 			printk(":");
 	}
@@ -1729,11 +2193,11 @@ smap_get_node_addr(struct smap_chan *smap)
 		printk("checksum %04x is read from EEPROM, "
 			"and %04x is calculated by mac address read now.\n",
 							cksum, sum);
-		smap_print_mac_address(smap);
+		smap_print_mac_address(smap, smap->hwaddr);
 		memset(smap->hwaddr, 0, 6);
 		return(-1);
 	}
-	smap_print_mac_address(smap);
+	smap_print_mac_address(smap, smap->hwaddr);
 	if (!smap->net_dev) {
 		printk("%s: net_dev is error(null).\n", smap->net_dev->name);
 		memset(smap->hwaddr, 0, 6);
@@ -1758,6 +2222,8 @@ smap_base_init(struct smap_chan *smap)
 
 	smap->rxbrp = SMAP_RXBUFBASE;
 	smap->rxbdi = 0;
+
+	smap->txicnt = smap->rxicnt = 0;
 
 	return;
 }
@@ -1821,17 +2287,20 @@ static void
 smap_dump_reg(struct smap_chan *smap)
 {
 	printk("PlayStation 2 SMAP register\n");
-	printk("BD MODE(0x%02x), INTR STAT(0x%04x), ENA(0x%04x)\n",
-		SMAPREG8(smap,SMAP_BD_MODE),
+	printk("DMA MODE(0x%02x), BD MODE(0x%02x)\n",
+		SMAPREG8(smap,SMAP_DMA_MODE),SMAPREG8(smap,SMAP_BD_MODE));
+	printk("INTR STAT(0x%04x), ENA(0x%04x)\n",
 		SMAPREG16(smap,SMAP_INTR_STAT),
 		SMAPREG16(smap,SMAP_INTR_ENABLE));
-	printk("TX:CTRL(0x%02x), PTR(0x%04x), FRM CNT(0x%02x)\n",
+	printk("TX:CTRL(0x%02x), PTR(0x%04x), SLICE(0x%04x), FRM CNT(0x%02x)\n",
 		SMAPREG8(smap,SMAP_TXFIFO_CTRL),
 		SMAPREG16(smap,SMAP_TXFIFO_WR_PTR),
+		SMAPREG16(smap,SMAP_TXFIFO_DMA_SLICE_CNT),
 		SMAPREG8(smap,SMAP_TXFIFO_FRAME_CNT));
-	printk("RX:CTRL(0x%02x), PTR(0x%04x), FRM CNT(0x%02x)\n",
+	printk("RX:CTRL(0x%02x), PTR(0x%04x), SLICE(0x%04x), FRM CNT(0x%02x)\n",
 		SMAPREG8(smap,SMAP_RXFIFO_CTRL),
 		SMAPREG16(smap,SMAP_RXFIFO_RD_PTR),
+		SMAPREG16(smap,SMAP_RXFIFO_DMA_SLICE_CNT),
 		SMAPREG8(smap,SMAP_RXFIFO_FRAME_CNT));
 }
 
@@ -1902,34 +2371,347 @@ smap_dump_emac3_reg(struct smap_chan *smap)
 /*--------------------------------------------------------------------------*/
 
 static void
+smap_dma_force_break(struct smap_chan *smap)
+{
+	int i, ret;
+	struct net_device *net_dev = smap->net_dev;
+	struct completion compl;
+
+	if ((smap->flags & SMAP_F_DMA_ENABLE) == 0)
+		return;
+
+	init_completion(&compl);
+	if (smap->flags & SMAP_F_DMA_TX_ENABLE) {
+		i = 100;
+		do {
+			if (--i == 0)
+				break;
+			ret = ps2sif_callrpc(&smap->cd_smap_tx_end, 0,
+				SIF_RPCM_NOWAIT, NULL, 0, NULL, 0,
+				(ps2sif_endfunc_t)smap_rpcend_notify,
+				(void *)&compl);
+			switch (ret) {
+			case 0:
+				break;
+			case -SIF_RPCE_SENDP:
+				break;
+			default:
+				printk("%s: TX DMA stop callrpc failed(%d)\n",
+							net_dev->name, ret);
+				break;
+			}
+		} while (ret == -SIF_RPCE_SENDP);
+		if (i == 0) {
+			printk("%s: TX DMA stop callrpc failed2\n",
+								net_dev->name);
+		} else {
+			if (ret == 0) {
+				wait_for_completion(&compl);
+			}
+		}
+	}
+	if (smap->flags & SMAP_F_DMA_RX_ENABLE) {
+		i = 100;
+		do {
+			if (--i == 0)
+				break;
+			ret = ps2sif_callrpc(&smap->cd_smap_rx_end, 0,
+				SIF_RPCM_NOWAIT, NULL, 0, NULL, 0,
+				(ps2sif_endfunc_t)smap_rpcend_notify,
+				(void *)&compl);
+			switch (ret) {
+			case 0:
+				break;
+			case -SIF_RPCE_SENDP:
+				break;
+			default:
+				printk("%s: RX DMA stop callrpc failed(%d)\n",
+							net_dev->name, ret);
+				break;
+			}
+		} while (ret == -SIF_RPCE_SENDP);
+		if (i == 0) {
+			printk("%s: RX DMA stop callrpc failed2\n",
+								net_dev->name);
+		} else {
+			if (ret == 0) {
+				wait_for_completion(&compl);
+			}
+		}
+	}
+	return;
+}
+
+static void
+smap_rpcend_notify(void *arg)
+{
+	complete((struct completion *)arg);
+	return;
+}
+
+static void
+smap_dma_setup(struct smap_chan *smap)
+{
+	int loop;
+	volatile int j;
+	struct completion compl;
+
+	init_completion(&compl);
+	smap->flags &= ~(SMAP_F_DMA_ENABLE|SMAP_F_DMA_TX_ENABLE|SMAP_F_DMA_RX_ENABLE);
+
+	/* bind DMA relay module */
+	for (loop = 100; loop; loop--) {
+		ps2sif_bindrpc(&smap->cd_smap_tx, SIFNUM_SMAP_TX_DMA_BEGIN,
+			SIF_RPCM_NOWAIT, smap_rpcend_notify, (void *)&compl);
+		wait_for_completion(&compl);
+		if (smap->cd_smap_tx.serve != 0)
+			break;
+		j = 0x010000;
+		while (j--) ;
+	}
+	if (smap->cd_smap_tx.serve == 0) {
+		printk("%s: dma setup: bind error 1, use PIO\n", smap->net_dev->name);
+		return;
+	}
+
+	for (loop = 100; loop; loop--) {
+		ps2sif_bindrpc(&smap->cd_smap_tx_end, SIFNUM_SMAP_TX_DMA_END,
+			SIF_RPCM_NOWAIT, smap_rpcend_notify, (void *)&compl);
+		wait_for_completion(&compl);
+		if (smap->cd_smap_tx_end.serve != 0)
+			break;
+		j = 0x010000;
+		while (j--) ;
+	}
+	if (smap->cd_smap_tx_end.serve == 0) {
+		printk("%s: dma setup: bind error 2, use PIO\n", smap->net_dev->name);
+		return;
+	}
+
+	for (loop = 100; loop; loop--) {
+		ps2sif_bindrpc(&smap->cd_smap_rx, SIFNUM_SMAP_RX_DMA_BEGIN,
+			SIF_RPCM_NOWAIT, smap_rpcend_notify, (void *)&compl);
+		wait_for_completion(&compl);
+		if (smap->cd_smap_rx.serve != 0)
+			break;
+		j = 0x010000;
+		while (j--) ;
+	}
+	if (smap->cd_smap_rx.serve == 0) {
+		printk("%s: dma setup: bind error 3, use PIO\n", smap->net_dev->name);
+		return;
+	}
+
+	for (loop = 100; loop; loop--) {
+		ps2sif_bindrpc(&smap->cd_smap_rx_end, SIFNUM_SMAP_RX_DMA_END,
+			SIF_RPCM_NOWAIT, smap_rpcend_notify, (void *)&compl);
+		wait_for_completion(&compl);
+		if (smap->cd_smap_rx_end.serve != 0)
+			break;
+		j = 0x010000;
+		while (j--) ;
+	}
+	if (smap->cd_smap_rx_end.serve == 0) {
+		printk("%s: dma setup: bind error 4, use PIO\n", smap->net_dev->name);
+		return;
+	}
+
+	/* get buffer address for TX DMA */
+	if (ps2sif_callrpc(&smap->cd_smap_tx, SIFNUM_SmapGetTxBufAddr,
+			SIF_RPCM_NOWAIT,
+			NULL, 0, &smap->txdma_ibuf, sizeof(u_int32_t),
+			smap_rpcend_notify, (void *)&compl) != 0) {
+		printk("%s: dma setup: get dma Txbuf address error, use PIO\n",
+							smap->net_dev->name);
+		return;
+	}
+	wait_for_completion(&compl);
+	smap->txdma_ibuf = (u_int32_t)KSEG0ADDR(ps2sif_bustovirt(smap->txdma_ibuf));
+	smap->flags |= (SMAP_F_DMA_TX_ENABLE|SMAP_F_DMA_ENABLE);
+
+	if (smap->flags & SMAP_F_PRINT_MSG) {
+		printk("%s: dma setup: txdma_ibuf = 0x%08x\n",
+				smap->net_dev->name, smap->txdma_ibuf);
+	}
+
+	/* get buffer address for RX DMA */
+	if (ps2sif_callrpc(&smap->cd_smap_rx, SIFNUM_SmapGetRxBufAddr,
+			SIF_RPCM_NOWAIT,
+			NULL, 0, &smap->rxdma_ibuf, sizeof(u_int32_t),
+			smap_rpcend_notify, (void *)&compl) != 0) {
+		printk("%s: dma setup: get dma Rxbuf address error, use PIO\n",
+							smap->net_dev->name);
+		return;
+	}
+	wait_for_completion(&compl);
+	smap->rxdma_ibuf = (u_int32_t)KSEG0ADDR(ps2sif_bustovirt(smap->rxdma_ibuf));
+	smap->flags |= (SMAP_F_DMA_RX_ENABLE|SMAP_F_DMA_ENABLE);
+
+	if (smap->flags & SMAP_F_PRINT_MSG) {
+		printk("%s: dma setup: rxdma_ibuf = 0x%08x\n",
+				smap->net_dev->name, smap->rxdma_ibuf);
+	}
+
+	return;
+}
+
+/*--------------------------------------------------------------------------*/
+
+static void
+smap_run(struct smap_chan *smap)
+{
+	unsigned long flags;
+
+	if ((smap->flags & SMAP_F_LINKVALID) == 0)
+		return;
+	if ((smap->flags & SMAP_F_INITDONE) == 0)
+		return;
+	if ((smap->flags & SMAP_F_OPENED) == 0) {
+		spin_lock_irqsave(&smap->spinlock, flags);
+		while (smap->txqueue.qlen > 0) {
+			spin_unlock_irqrestore(&smap->spinlock, flags);
+			(void)smap_start_xmit2(smap);
+			(void)smap_tx_intr(smap->net_dev);
+			spin_lock_irqsave(&smap->spinlock, flags);
+		}
+		spin_unlock_irqrestore(&smap->spinlock, flags);
+		if (smap->tx_qpkt_compl != NULL)
+			complete(smap->tx_qpkt_compl); /*notify all pkts sent*/
+		netif_stop_queue(smap->net_dev);
+		return;
+	}
+
+	for (;;) {
+		if ((smap->flags & SMAP_F_OPENED) == 0) {
+			spin_lock_irqsave(&smap->spinlock, flags);
+			while (smap->txqueue.qlen > 0) {
+				spin_unlock_irqrestore(&smap->spinlock, flags);
+				(void)smap_start_xmit2(smap);
+				(void)smap_tx_intr(smap->net_dev);
+				spin_lock_irqsave(&smap->spinlock, flags);
+			}
+			spin_unlock_irqrestore(&smap->spinlock, flags);
+			if (smap->tx_qpkt_compl != NULL)
+				complete(smap->tx_qpkt_compl); /*notify all pkts sent*/
+			netif_stop_queue(smap->net_dev);
+			break;
+		}
+
+		spin_lock_irqsave(&smap->spinlock, flags);
+		if ((smap->txqueue.qlen > 0) && (smap->flags & SMAP_F_OPENED)) {
+			spin_unlock_irqrestore(&smap->spinlock, flags);
+			(void)smap_start_xmit2(smap);
+		} else
+			spin_unlock_irqrestore(&smap->spinlock, flags);
+
+		spin_lock_irqsave(&smap->spinlock, flags);
+		if ((smap->txicnt > 0) && (smap->flags & SMAP_F_OPENED)) {
+			spin_unlock_irqrestore(&smap->spinlock, flags);
+			(void)smap_tx_intr(smap->net_dev);
+		} else
+			spin_unlock_irqrestore(&smap->spinlock, flags);
+
+		spin_lock_irqsave(&smap->spinlock, flags);
+		if ((smap->rxicnt > 0) && (smap->flags & SMAP_F_OPENED)) {
+			spin_unlock_irqrestore(&smap->spinlock, flags);
+			(void)smap_rx_intr(smap->net_dev);
+		} else
+			spin_unlock_irqrestore(&smap->spinlock, flags);
+
+		spin_lock_irqsave(&smap->spinlock, flags);
+		if ( (smap->txqueue.qlen == 0) && (smap->txicnt == 0) &&
+		     (smap->rxicnt == 0) ) {
+			spin_unlock_irqrestore(&smap->spinlock, flags);
+			break;
+		} else
+			spin_unlock_irqrestore(&smap->spinlock, flags);
+	}
+
+	return;
+}
+
+static int
+smap_thread(void *arg)
+{
+	struct smap_chan *smap = (struct smap_chan *)arg;
+	unsigned long flags;
+
+	spin_lock_irqsave(&current->sigmask_lock, flags);
+	siginitsetinv(&current->blocked,
+			sigmask(SIGKILL)|sigmask(SIGINT)|sigmask(SIGTERM));
+	recalc_sigpending(current);
+	spin_unlock_irqrestore(&current->sigmask_lock, flags);
+
+	lock_kernel();
+
+	/* get rid of all our resources related to user space */
+	daemonize();
+
+	/* Set the name of this process. */
+	sprintf(current->comm, "smap");		/* up to 16B */
+        
+	unlock_kernel();
+
+	smap->smaprun_task = current;
+
+	while (1) {
+		wait_queue_t wait;
+		init_waitqueue_entry(&wait, current);
+		add_wait_queue(&smap->wait_smaprun, &wait);
+		set_current_state(TASK_INTERRUPTIBLE);
+
+		(void)smap_run(smap);
+
+		schedule();
+		remove_wait_queue(&smap->wait_smaprun, &wait);
+		if (signal_pending(current))
+			break;
+	}
+
+	smap->smaprun_task = NULL;
+	if (smap->smaprun_compl != NULL)
+		complete(smap->smaprun_compl);	/* notify that we've exited */
+
+	return(0);
+}
+
+/*--------------------------------------------------------------------------*/
+
+static void
 smap_chk_linkvalid(struct smap_chan *smap)
 {
 	u_int16_t phyval = 0;
+	struct net_device *net_dev = smap->net_dev;
 
 	if ((smap->flags & SMAP_F_INITDONE) == 0)
 		return;
 
-	phyval = (u_int16_t)smap_read_phy(smap, DsPHYTER_ADDRESS, DsPHYTER_PHYSTS);
-	if ((phyval & PHY_STS_LINK) == 0) {
+	phyval = (u_int16_t)smap_read_phy(smap, DsPHYTER_ADDRESS,DsPHYTER_BMSR);
+	if ((phyval & PHY_BMSR_LINK) == 0) {
 		if (smap->flags & SMAP_F_LINKVALID) {
 			smap->flags &= ~(SMAP_F_LINKESTABLISH|SMAP_F_LINKVALID);
 			printk("%s: link down\n", smap->net_dev->name);
-			(void)set_bit(0, (void *)&smap->net_dev->tbusy);
+			netif_carrier_off(net_dev);
+			netif_stop_queue(net_dev);
+			(void)smap_dma_force_break(smap);
 			(void)smap_reset(smap, RESET_ONLY);
+			(void)smap_skb_queue_clear(smap, &smap->txqueue);
 		}
 	}
-	if (phyval & PHY_STS_LINK) {
+	if (phyval & PHY_BMSR_LINK) {
 		if ((smap->flags & SMAP_F_LINKVALID) == 0) {
 			(void)smap_reset(smap, RESET_INIT);
 			(void)smap_txrx_XXable(smap, DISABLE);
+			netif_carrier_on(net_dev);
 			if (smap->flags & SMAP_F_OPENED) {
 				(void)smap_txbd_init(smap);
 				(void)smap_rxbd_init(smap);
+				(void)smap_skb_queue_init(smap, &smap->txqueue);
 				(void)smap_clear_all_interrupt(smap);
 				(void)smap_interrupt_XXable(smap, ENABLE);
 				(void)smap_txrx_XXable(smap, ENABLE);
-				(void)clear_bit(0, (void *)&smap->net_dev->tbusy);
 				(void)smap_multicast_list(smap->net_dev);
+				netif_wake_queue(net_dev);
 			} else {
 				printk("%s: you need \"ifup ethX\"\n",
 							smap->net_dev->name);
@@ -1947,33 +2729,23 @@ static int
 smap_chk_linkvalid_thread(void *arg)
 {
 	struct smap_chan *smap = (struct smap_chan *)arg;
+	unsigned long flags;
+
+	spin_lock_irqsave(&current->sigmask_lock, flags);
+	siginitsetinv(&current->blocked,
+			sigmask(SIGKILL)|sigmask(SIGINT)|sigmask(SIGTERM));
+	recalc_sigpending(current);
+	spin_unlock_irqrestore(&current->sigmask_lock, flags);
 
 	lock_kernel();
 
-	/*
-	 * If we were started as result of loading a module, close all of the
-	 * user space pages.  We don't need them, and if we didn't close them
-	 * they would be locked into memory.
-	 */
-	exit_mm(current);
+	/* get rid of all our resources related to user space */
+	daemonize();
 
-	current->session = 1;
-	current->pgrp = 1;
-        /*
-         * FIXME(eric) this is still a child process of the one that did the insmod.
-         * This needs to be attached to task[0] instead.
-         */
-
-	siginitsetinv(&current->blocked,
-		      sigmask(SIGKILL)|sigmask(SIGINT)|sigmask(SIGTERM));
-        current->fs->umask = 0;
-
-	/*
-	 * Set the name of this process.
-	 */
+	/* Set the name of this process. */
 	sprintf(current->comm, "smap chk lv %d", smap_chklv_ival);
 						/* up to 16B */
-        
+
 	unlock_kernel();
 
 	smap->chk_linkvalid_task = current;
@@ -1988,50 +2760,58 @@ smap_chk_linkvalid_thread(void *arg)
 	}
 
 	smap->chk_linkvalid_task = NULL;
-	if (smap->chk_linkvalid_sem != NULL)
-		up(smap->chk_linkvalid_sem);	/* notify that we've exited */
+	if (smap->chk_linkvalid_compl != NULL)
+		complete(smap->chk_linkvalid_compl);/* notify that we've exited */
 
 	return(0);
 }
 
 /*--------------------------------------------------------------------------*/
 
+static int smap_dma_enable = 1;
+MODULE_PARM(smap_dma_enable, "i");
+
 static int
 smap_init_thread(void *arg)
 {
 	struct smap_chan *smap = (struct smap_chan *)arg;
+	unsigned long flags;
+
+	spin_lock_irqsave(&current->sigmask_lock, flags);
+	siginitsetinv(&current->blocked,
+			sigmask(SIGKILL)|sigmask(SIGINT)|sigmask(SIGTERM));
+	recalc_sigpending(current);
+	spin_unlock_irqrestore(&current->sigmask_lock, flags);
 
 	lock_kernel();
 
-	/*
-	 * If we were started as result of loading a module, close all of the
-	 * user space pages.  We don't need them, and if we didn't close them
-	 * they would be locked into memory.
-	 */
-	exit_mm(current);
+	/* get rid of all our resources related to user space */
+	daemonize();
 
-	current->session = 1;
-	current->pgrp = 1;
-        /*
-         * FIXME(eric) this is still a child process of the one that did the insmod.
-         * This needs to be attached to task[0] instead.
-         */
-
-	siginitsetinv(&current->blocked,
-		      sigmask(SIGKILL)|sigmask(SIGINT)|sigmask(SIGTERM));
-        current->fs->umask = 0;
-
-	/*
-	 * Set the name of this process.
-	 */
+#if 1
+	reparent_to_init();
+#endif
+	/* Set the name of this process. */
 	sprintf(current->comm, "smap init");	/* up to 16B */
-        
+
 	unlock_kernel();
 
 	smap_reset(smap, RESET_INIT);
 	smap_txrx_XXable(smap, DISABLE);
 	smap_txbd_init(smap);
 	smap_rxbd_init(smap);
+
+	if (smap_dma_enable) {
+		smap_dma_setup(smap);
+	} else {
+		printk("PlayStation 2 SMAP: PIO mode.\n");
+		smap->flags &= ~(SMAP_F_DMA_ENABLE|SMAP_F_DMA_TX_ENABLE|SMAP_F_DMA_RX_ENABLE);
+	}
+
+	if (smap->flags & SMAP_F_LINKVALID)
+		netif_carrier_on(smap->net_dev);
+	else
+		netif_carrier_off(smap->net_dev);
 
 	smap->irq = IRQ_SBUS_PCIC;
 
@@ -2042,12 +2822,15 @@ smap_init_thread(void *arg)
 
 extern int ps2_pccard_present;
 
-static int
-smap_probe(void)
+int
+smap_probe(struct net_device *net_dev)
 {
 	struct smap_chan *smap = NULL;
-	struct device *net_dev = NULL;
+	int modflag = 0;
 	int r;
+
+	if (net_dev == NULL)
+		modflag = 1;
 
 	if (ps2_pccard_present != 0x0100) {
 		printk("PlayStation 2 HDD/Ethernet device NOT present.\n");
@@ -2068,13 +2851,18 @@ smap_probe(void)
 	memset(smap, 0, sizeof(struct smap_chan));
 
 	/* get & init network device structure */
-	net_dev = init_etherdev(NULL, 0);
-	if (net_dev == NULL) {
-		printk("PlayStation 2 SMAP: init_etherdev error\n");
-		goto error;
+	if (modflag) {
+		net_dev = init_etherdev(NULL, 0);
+		if (net_dev == NULL) {
+			printk("PlayStation 2 SMAP: init_etherdev error\n");
+			goto error;
+		}
+	} else {
+		ether_setup(net_dev);
 	}
 	smap->net_dev = net_dev;
 	net_dev->priv = smap;
+	SET_MODULE_OWNER(net_dev);
 
 	net_dev->open = smap_open;
 	net_dev->stop = smap_close;
@@ -2083,14 +2871,18 @@ smap_probe(void)
 	net_dev->set_multicast_list = smap_multicast_list;
 	net_dev->get_stats = smap_get_stats;
 	net_dev->set_mac_address = NULL;
+#ifdef HAVE_TX_TIMEOUT
+	net_dev->tx_timeout = smap_tx_timeout;
+	net_dev->watchdog_timeo = 5 * HZ;
+#endif /* HAVE_TX_TIMEOUT */
 
 	/* alloc tx/rx buffer(16B align) */
-	smap->dtxbuf = kmalloc(SMAP_TXMAXSIZE+SMAP_ALIGN+SMAP_TXMAXTAILPAD,
+	smap->dtxbuf = kmalloc(SMAP_BUFSIZE+SMAP_ALIGN+SMAP_TXMAXTAILPAD,
 								GFP_KERNEL);
-	smap->drxbuf = kmalloc(SMAP_RXMAXSIZE+SMAP_ALIGN+SMAP_RXMAXTAILPAD,
+	smap->drxbuf = kmalloc(SMAP_BUFSIZE+SMAP_ALIGN+SMAP_RXMAXTAILPAD,
 								GFP_KERNEL);
 	if ((smap->dtxbuf == NULL) || (smap->drxbuf == NULL)){
-		printk("PlayStation 2 SMAP: tx(%x)/rx(%x) buffer alloc error\n",
+		printk("PlayStation 2 SMAP: tx(%p)/rx(%p) buffer alloc error\n",
 				smap->dtxbuf, smap->drxbuf);
 		goto error;
 	}
@@ -2109,10 +2901,18 @@ smap_probe(void)
 	if ( ((int)smap->txbuf & (SMAP_ALIGN-1)) ||
 				((int)smap->rxbuf & (SMAP_ALIGN-1)) ) {
 		printk("PlayStation 2 SMAP: buffer alignment error, "
-			"tx buf=0x%x, rx buf=0x%x\n", smap->txbuf, smap->rxbuf);
+			"tx buf=0x%p, rx buf=0x%p\n", smap->txbuf, smap->rxbuf);
 	}
 
 	smap_base_init(smap);
+	spin_lock_init(&smap->spinlock);
+	init_waitqueue_head(&smap->wait_linknego);
+	init_waitqueue_head(&smap->wait_linkvalid);
+	init_waitqueue_head(&smap->wait_chk_linkvalid);
+	init_waitqueue_head(&smap->wait_smaprun);
+#ifdef HAVE_TX_TIMEOUT
+	init_waitqueue_head(&smap->wait_timeout);
+#endif /* HAVE_TX_TIMEOUT */
 	r = smap_get_node_addr(smap);
 	if (r < 0)
 		goto error;
@@ -2121,10 +2921,16 @@ smap_probe(void)
 	/* create and start thread */
 	kernel_thread(smap_init_thread, (void *)smap, 0);
 	if (smap_chklv_ival > 0) {
+		if (smap_chklv_ival > 999)
+			smap_chklv_ival = 999;	/* MAX: a three-digit number */
 		kernel_thread(smap_chk_linkvalid_thread, (void *)smap, 0);
 	}
+#ifdef HAVE_TX_TIMEOUT
+	kernel_thread(smap_timeout_thread, (void *)smap, 0);
+#endif /* HAVE_TX_TIMEOUT */
+	kernel_thread(smap_thread, (void *)smap, 0);
 
-	printk("PlayStation 2 SMAP(Ethernet) device driver is loaded.\n");
+	printk("PlayStation 2 SMAP(Ethernet) device driver.\n");
 
 	return(0);	/* success */
 
@@ -2139,8 +2945,10 @@ error:
 		if (smap->net_dev) {
 			if (smap->net_dev->flags & IFF_UP)
 				dev_close(smap->net_dev);
-			unregister_netdev(smap->net_dev);
-			kfree(smap->net_dev);
+			if (modflag) {
+				unregister_netdev(smap->net_dev);
+				kfree(smap->net_dev);
+			}
 		}
 		kfree(smap);
 	}
@@ -2148,21 +2956,11 @@ error:
 	return(-ENODEV);
 }
 
-/*--------------------------------------------------------------------------*/
-
-#if defined(MODULE)
-
-int
-init_module(void)
-{
-	return(smap_probe());
-}
-
 void
-cleanup_module(void)
+smap_cleanup_module(void)
 {
 	struct smap_chan *smap = smap_chan;
-	struct device *net_dev;
+	struct net_device *net_dev;
 
 	if (smap == NULL) {
 		printk("smap control structure error(null).\n");
@@ -2170,14 +2968,39 @@ cleanup_module(void)
 	}
 
 	if (smap->chk_linkvalid_task != NULL) {
-		struct semaphore sem = MUTEX_LOCKED;
+		struct completion compl;
 
-		smap->chk_linkvalid_sem = &sem;
+		init_completion(&compl);
+		smap->chk_linkvalid_compl = &compl;
 		send_sig(SIGKILL, smap->chk_linkvalid_task, 1);
 
 		/* wait the thread exit */
-		down(&sem);
-		smap->chk_linkvalid_sem = NULL;
+		wait_for_completion(&compl);
+		smap->chk_linkvalid_compl = NULL;
+	}
+#ifdef HAVE_TX_TIMEOUT
+	if (smap->timeout_task != NULL) {
+		struct completion compl;
+
+		init_completion(&compl);
+		smap->timeout_compl = &compl;
+		send_sig(SIGKILL, smap->timeout_task, 1);
+
+		/* wait the thread exit */
+		wait_for_completion(&compl);
+		smap->timeout_compl = NULL;
+	}
+#endif /* HAVE_TX_TIMEOUT */
+	if (smap->smaprun_task != NULL) {
+		struct completion compl;
+
+		init_completion(&compl);
+		smap->smaprun_compl = &compl;
+		send_sig(SIGKILL, smap->smaprun_task, 1);
+
+		/* wait the thread exit */
+		wait_for_completion(&compl);
+		smap->smaprun_compl = NULL;
 	}
 
 	if (smap->net_dev == NULL)
@@ -2210,12 +3033,19 @@ end:
 	printk(" done\n");
 	return;
 }
-#else
-int smap_init_module(void)
+
+int __init
+smap_init_module(void)
 {
-	return(smap_probe());
+	return(smap_probe(NULL));
 }
-#endif /* MODULE */
+
+module_init(smap_init_module);
+module_exit(smap_cleanup_module);
+
+MODULE_AUTHOR("Sony Computer Entertainment Inc.");
+MODULE_DESCRIPTION("PlayStation 2 ethernet device driver");
+MODULE_LICENSE("GPL");
 
 /*--------------------------------------------------------------------------*/
 

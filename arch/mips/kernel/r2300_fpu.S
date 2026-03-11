@@ -1,6 +1,4 @@
-/* $Id: r2300_fpu.S,v 1.5 1999/05/01 22:40:36 ralf Exp $
- * r2300_fpu.S: Save/restore floating point context for signal handlers.
- *
+/*
  * This file is subject to the terms and conditions of the GNU General Public
  * License.  See the file "COPYING" in the main directory of this archive
  * for more details.
@@ -12,17 +10,13 @@
  *
  * Further modifications to make this work:
  * Copyright (c) 1998 Harald Koerfgen
- * Copyright (C) 2000  Sony Computer Entertainment Inc.
  */
-#include <linux/autoconf.h>
 #include <asm/asm.h>
+#include <asm/errno.h>
 #include <asm/fpregdef.h>
 #include <asm/mipsregs.h>
 #include <asm/offset.h>
 #include <asm/regdef.h>
-#ifdef CONFIG_CONTEXT_R5900
-#include <asm/r5900_offset.h>
-#endif
 
 #define EX(a,b)							\
 9:	a,##b;							\
@@ -33,9 +27,9 @@
 	.set	noreorder
 	.set	mips1
 	/* Save floating point context */
-LEAF(r2300_save_fp_context)
-
-	cfc1	t1,fcr31		/* sync fpu also */
+LEAF(_save_fp_context)
+	li	v0, 0					# assume success
+	cfc1	t1,fcr31
 	EX(swc1	$f0,(SC_FPREGS+0)(a0))
 	EX(swc1	$f1,(SC_FPREGS+8)(a0))
 	EX(swc1	$f2,(SC_FPREGS+16)(a0))
@@ -68,19 +62,13 @@ LEAF(r2300_save_fp_context)
 	EX(swc1	$f29,(SC_FPREGS+232)(a0))
 	EX(swc1	$f30,(SC_FPREGS+240)(a0))
 	EX(swc1	$f31,(SC_FPREGS+248)(a0))
-#ifdef CONFIG_CONTEXT_R5900
-	/* save fp_acc */
-	mtc1    $0,  $f0
-	madd.s  $f0, $f0, $f0	/* $f0 = fpacc + 0.0f * 0.0f */
-	EX(swc1	$f0,(SC_FP_ACC)(a0))
-#endif
-	EX(sw	t1,SC_FPC_CSR(a0))
+	EX(sw	t1,(SC_FPC_CSR)(a0))
 	cfc1	t0,$0				# implementation/version
 	jr	ra
 	.set	nomacro
-	 EX(sw	t0,SC_FPC_EIR(a0))
+	 EX(sw	t0,(SC_FPC_EIR)(a0))
 	.set	macro
-	END(r2300_save_fp_context)
+	END(_save_fp_context)
 
 /*
  * Restore FPU state:
@@ -91,14 +79,9 @@ LEAF(r2300_save_fp_context)
  * frame on the current content of c0_status, not on the content of the
  * stack frame which might have been changed by the user.
  */
-LEAF(r2300_restore_fp_context)
-	EX(lw t0,SC_FPC_CSR(a0))
-#ifdef CONFIG_CONTEXT_R5900
-	/* restore fp_acc */
-	EX(lwc1	$f0,(SC_FP_ACC)(a0))
-	mtc1    $0,  $f1
-	adda.s  $f1, $f0		/* fpacc <- $f0 + 0.0f */
-#endif
+LEAF(_restore_fp_context)
+	li	v0, 0					# assume success
+	EX(lw t0,(SC_FPC_CSR)(a0))
 	EX(lwc1	$f0,(SC_FPREGS+0)(a0))
 	EX(lwc1	$f1,(SC_FPREGS+8)(a0))
 	EX(lwc1	$f2,(SC_FPREGS+16)(a0))
@@ -133,4 +116,11 @@ LEAF(r2300_restore_fp_context)
 	EX(lwc1	$f31,(SC_FPREGS+248)(a0))
 	jr	ra
 	 ctc1	t0,fcr31
-	END(r2300_restore_fp_context)
+	END(_restore_fp_context)
+	.set	reorder
+
+	.type	fault@function
+	.ent	fault
+fault:	li	v0, -EFAULT
+	jr	ra
+	.end	fault

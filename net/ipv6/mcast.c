@@ -1,3 +1,5 @@
+/* $USAGI: mcast.c,v 1.22 2001/08/16 23:07:06 yoshfuji Exp $ */
+
 /*
  *	Multicast support for IPv6
  *	Linux INET6 implementation 
@@ -5,7 +7,7 @@
  *	Authors:
  *	Pedro Roque		<roque@di.fc.ul.pt>	
  *
- *	$Id: mcast.c,v 1.17 1998/08/26 12:05:06 davem Exp $
+ *	$Id: mcast.c,v 1.38 2001/08/15 07:36:31 davem Exp $
  *
  *	Based on linux/ipv4/igmp.c and linux/ipv4/ip_sockglue.c 
  *
@@ -15,11 +17,18 @@
  *      2 of the License, or (at your option) any later version.
  */
 
+/* Changes:
+ *
+ *	yoshfuji	: fix format of router-alert option
+ */
+
 #define __NO_VERSION__
 #include <linux/config.h>
 #include <linux/module.h>
 #include <linux/errno.h>
 #include <linux/types.h>
+#include <linux/random.h>
+#include <linux/string.h>
 #include <linux/socket.h>
 #include <linux/sockios.h>
 #include <linux/sched.h>
@@ -43,14 +52,40 @@
 
 #include <net/checksum.h>
 
+#ifdef CONFIG_IPV6_MLD6_DEBUG
+#include <linux/inet.h>
+#endif
+
 /* Set to 3 to get tracing... */
-#define MCAST_DEBUG 2
+#ifdef CONFIG_IPV6_MLD6_DEBUG
+#define MCAST_DEBUG 3
+#else
+#define MCAST_DEBUG 1
+#endif
+
+#define MDBG(x)		printk x
+#define NOMDBG(x)	do { ; } while(0)
 
 #if MCAST_DEBUG >= 3
-#define MDBG(x) printk x
+#define MDBG3(x)	MDBG(x)
 #else
-#define MDBG(x)
+#define MDBG3(x)	NOMDBG(x)
 #endif
+
+#if MCAST_DEBUB >= 2
+#define MDBG2(x)	MDBG(x)
+#else
+#define MDBG2(x)	NOMDBG(x)
+#endif
+
+#if MCAST_DEBUG >= 1
+#define MDBG1(x)	MDBG(x)
+#else
+#define MDBG1(x)	NOMDBG(x)
+#endif
+
+/* Big mc list lock for all the sockets */
+static rwlock_t ipv6_sk_mc_lock = RW_LOCK_UNLOCKED;
 
 static struct socket *igmp6_socket;
 
@@ -61,20 +96,23 @@ void igmp6_timer_handler(unsigned long data);
 #define IGMP6_UNSOLICITED_IVAL	(10*HZ)
 
 /*
- *	Hash list of configured multicast addresses
- */
-static struct ifmcaddr6		*inet6_mcast_lst[IN6_ADDR_HSIZE];
-
-/*
  *	socket join on multicast group
  */
 
 int ipv6_sock_mc_join(struct sock *sk, int ifindex, struct in6_addr *addr)
 {
-	struct device *dev = NULL;
+	struct net_device *dev = NULL;
 	struct ipv6_mc_socklist *mc_lst;
 	struct ipv6_pinfo *np = &sk->net_pinfo.af_inet6;
 	int err;
+#ifdef CONFIG_IPV6_MLD6_DEBUG
+	char abuf[128];
+	in6_ntop(addr, abuf);
+
+	MDBG3((KERN_DEBUG
+		"ipv6_sock_mc_join(sk=%p, ifindex=%d, addr=%s)\n",
+		sk, ifindex, abuf));
+#endif
 
 	if (!(ipv6_addr_type(addr) & IPV6_ADDR_MULTICAST))
 		return -EINVAL;
@@ -85,14 +123,14 @@ int ipv6_sock_mc_join(struct sock *sk, int ifindex, struct in6_addr *addr)
 		return -ENOMEM;
 
 	mc_lst->next = NULL;
-	memcpy(&mc_lst->addr, addr, sizeof(struct in6_addr));
-	mc_lst->ifindex = ifindex;
+	ipv6_addr_copy(&mc_lst->addr, addr);
 
 	if (ifindex == 0) {
 		struct rt6_info *rt;
 		rt = rt6_lookup(addr, NULL, 0, 0);
 		if (rt) {
 			dev = rt->rt6i_dev;
+			dev_hold(dev);
 			dst_release(&rt->u.dst);
 		}
 	} else
@@ -103,6 +141,8 @@ int ipv6_sock_mc_join(struct sock *sk, int ifindex, struct in6_addr *addr)
 		return -ENODEV;
 	}
 
+	mc_lst->ifindex = dev->ifindex;
+
 	/*
 	 *	now add/increase the group membership on the device
 	 */
@@ -111,11 +151,16 @@ int ipv6_sock_mc_join(struct sock *sk, int ifindex, struct in6_addr *addr)
 
 	if (err) {
 		sock_kfree_s(sk, mc_lst, sizeof(*mc_lst));
+		dev_put(dev);
 		return err;
 	}
 
+	write_lock_bh(&ipv6_sk_mc_lock);
 	mc_lst->next = np->ipv6_mc_list;
 	np->ipv6_mc_list = mc_lst;
+	write_unlock_bh(&ipv6_sk_mc_lock);
+
+	dev_put(dev);
 
 	return 0;
 }
@@ -127,18 +172,34 @@ int ipv6_sock_mc_drop(struct sock *sk, int ifindex, struct in6_addr *addr)
 {
 	struct ipv6_pinfo *np = &sk->net_pinfo.af_inet6;
 	struct ipv6_mc_socklist *mc_lst, **lnk;
+#ifdef CONFIG_IPV6_MLD6_DEBUG
+	char abuf[128];
+	in6_ntop(addr, abuf);
 
+	MDBG3((KERN_DEBUG
+		"ipv6_sock_mc_drop(sk=%p, ifindex=%d, addr=%s)\n",
+		sk, ifindex, abuf));
+#endif
+
+	write_lock_bh(&ipv6_sk_mc_lock);
 	for (lnk = &np->ipv6_mc_list; (mc_lst = *lnk) !=NULL ; lnk = &mc_lst->next) {
-		if (mc_lst->ifindex == ifindex &&
+		if ((ifindex == 0 || mc_lst->ifindex == ifindex) &&
 		    ipv6_addr_cmp(&mc_lst->addr, addr) == 0) {
-			struct device *dev;
+			struct net_device *dev;
+
 			*lnk = mc_lst->next;
-			if ((dev = dev_get_by_index(ifindex)) != NULL)
+			write_unlock_bh(&ipv6_sk_mc_lock);
+
+			/* Note: mc_lst->ifindex != 0 */
+			if ((dev = dev_get_by_index(mc_lst->ifindex)) != NULL) {
 				ipv6_dev_mc_dec(dev, &mc_lst->addr);
+				dev_put(dev);
+			}
 			sock_kfree_s(sk, mc_lst, sizeof(*mc_lst));
 			return 0;
 		}
 	}
+	write_unlock_bh(&ipv6_sk_mc_lock);
 
 	return -ENOENT;
 }
@@ -148,43 +209,115 @@ void ipv6_sock_mc_close(struct sock *sk)
 	struct ipv6_pinfo *np = &sk->net_pinfo.af_inet6;
 	struct ipv6_mc_socklist *mc_lst;
 
-	while ((mc_lst = np->ipv6_mc_list) != NULL) {
-		struct device *dev = dev_get_by_index(mc_lst->ifindex);
+	MDBG3((KERN_DEBUG
+		"ipv6_sock_mc_close(sk=%p)\n", sk));
 
-		if (dev)
-			ipv6_dev_mc_dec(dev, &mc_lst->addr);
+	write_lock_bh(&ipv6_sk_mc_lock);
+	while ((mc_lst = np->ipv6_mc_list) != NULL) {
+		struct net_device *dev;
 
 		np->ipv6_mc_list = mc_lst->next;
+		write_unlock_bh(&ipv6_sk_mc_lock);
+
+		dev = dev_get_by_index(mc_lst->ifindex);
+		if (dev) {
+			ipv6_dev_mc_dec(dev, &mc_lst->addr);
+			dev_put(dev);
+		}
+
 		sock_kfree_s(sk, mc_lst, sizeof(*mc_lst));
+
+		write_lock_bh(&ipv6_sk_mc_lock);
+	}
+	write_unlock_bh(&ipv6_sk_mc_lock);
+}
+
+int inet6_mc_check(struct sock *sk, struct in6_addr *addr)
+{
+	struct ipv6_mc_socklist *mc;
+#ifdef CONFIG_IPV6_MLD6_DEBUG
+	char abuf[128];
+	in6_ntop(addr, abuf);
+
+	MDBG3((KERN_DEBUG
+		"ipv6_sock_mc_check(sk=%p, addr=%s)\n",
+		sk, abuf));
+#endif
+
+	read_lock(&ipv6_sk_mc_lock);
+	for (mc = sk->net_pinfo.af_inet6.ipv6_mc_list; mc; mc=mc->next) {
+		if (ipv6_addr_cmp(&mc->addr, addr) == 0) {
+			read_unlock(&ipv6_sk_mc_lock);
+			return 1;
+		}
+	}
+	read_unlock(&ipv6_sk_mc_lock);
+
+	return 0;
+}
+
+static void ma_put(struct ifmcaddr6 *mc)
+{
+	MDBG3((KERN_DEBUG
+		"ma_put(mc=%p): refcnt=%d\n", 
+		mc, atomic_read(&mc->mca_refcnt)));
+
+	if (atomic_dec_and_test(&mc->mca_refcnt)) {
+		in6_dev_put(mc->idev);
+		kfree(mc);
 	}
 }
 
 static int igmp6_group_added(struct ifmcaddr6 *mc)
 {
+	struct net_device *dev = mc->idev->dev;
 	char buf[MAX_ADDR_LEN];
+#ifdef CONFIG_IPV6_MLD6_DEBUG
+	char abuf[128];
+#endif
 
+	spin_lock_bh(&mc->mca_lock);
+#ifdef CONFIG_IPV6_MLD6_DEBUG
+	in6_ntop(&mc->mca_addr, abuf);
+	MDBG3((KERN_DEBUG
+		"igmp6_group_added(mc=%p): mca_addr=%s, flag=%08x\n", 
+		mc, abuf, mc->mca_flags));
+#endif
 	if (!(mc->mca_flags&MAF_LOADED)) {
 		mc->mca_flags |= MAF_LOADED;
-		if (ndisc_mc_map(&mc->mca_addr, buf, mc->dev, 0) == 0)
-			dev_mc_add(mc->dev, buf, mc->dev->addr_len, 0);
+		if (ndisc_mc_map(&mc->mca_addr, buf, dev, 0) == 0)
+			dev_mc_add(dev, buf, dev->addr_len, 0);
 	}
+	spin_unlock_bh(&mc->mca_lock);
 
-	if (mc->dev->flags&IFF_UP)
+	if (dev->flags&IFF_UP)
 		igmp6_join_group(mc);
 	return 0;
 }
 
 static int igmp6_group_dropped(struct ifmcaddr6 *mc)
 {
+	struct net_device *dev = mc->idev->dev;
 	char buf[MAX_ADDR_LEN];
+#ifdef CONFIG_IPV6_MLD6_DEBUG
+	char abuf[128];
+#endif
 
+	spin_lock_bh(&mc->mca_lock);
+#ifdef CONFIG_IPV6_MLD6_DEBUG
+	in6_ntop(&mc->mca_addr, abuf);
+	MDBG3((KERN_DEBUG
+		"igmp6_group_dropped(mc=%p): mca_addr=%s, flag=%08x\n", 
+		mc, abuf, mc->mca_flags));
+#endif
 	if (mc->mca_flags&MAF_LOADED) {
 		mc->mca_flags &= ~MAF_LOADED;
-		if (ndisc_mc_map(&mc->mca_addr, buf, mc->dev, 0) == 0)
-			dev_mc_delete(mc->dev, buf, mc->dev->addr_len, 0);
+		if (ndisc_mc_map(&mc->mca_addr, buf, dev, 0) == 0)
+			dev_mc_delete(dev, buf, dev->addr_len, 0);
 	}
+	spin_unlock_bh(&mc->mca_lock);
 
-	if (mc->dev->flags&IFF_UP)
+	if (dev->flags&IFF_UP)
 		igmp6_leave_group(mc);
 	return 0;
 }
@@ -193,22 +326,37 @@ static int igmp6_group_dropped(struct ifmcaddr6 *mc)
 /*
  *	device multicast group inc (add if not found)
  */
-int ipv6_dev_mc_inc(struct device *dev, struct in6_addr *addr)
+int ipv6_dev_mc_inc(struct net_device *dev, struct in6_addr *addr)
 {
 	struct ifmcaddr6 *mc;
-	struct inet6_dev    *idev;
-	int hash;
+	struct inet6_dev *idev;
 
-	idev = ipv6_get_idev(dev);
+#ifdef CONFIG_IPV6_MLD6_DEBUG
+	char abuf[128];
+	in6_ntop(addr, abuf);
+
+	MDBG3((KERN_DEBUG
+		"ipv6_dev_mc_inc(dev=%p(%s), addr=%s)\n",
+		dev, dev->name ? dev->name :"<null>", abuf));
+#endif
+
+	idev = in6_dev_get(dev);
 
 	if (idev == NULL)
 		return -EINVAL;
 
-	hash = ipv6_addr_hash(addr);
+	write_lock_bh(&idev->lock);
+	if (idev->dead) {
+		write_unlock_bh(&idev->lock);
+		in6_dev_put(idev);
+		return -ENODEV;
+	}
 
-	for (mc = inet6_mcast_lst[hash]; mc; mc = mc->next) {
-		if (ipv6_addr_cmp(&mc->mca_addr, addr) == 0 && mc->dev == dev) {
-			atomic_inc(&mc->mca_users);
+	for (mc = idev->mc_list; mc; mc = mc->next) {
+		if (ipv6_addr_cmp(&mc->mca_addr, addr) == 0) {
+			mc->mca_users++;
+			write_unlock_bh(&idev->lock);
+			in6_dev_put(idev);
 			return 0;
 		}
 	}
@@ -219,67 +367,72 @@ int ipv6_dev_mc_inc(struct device *dev, struct in6_addr *addr)
 
 	mc = kmalloc(sizeof(struct ifmcaddr6), GFP_ATOMIC);
 
-	if (mc == NULL)
+	if (mc == NULL) {
+		write_unlock_bh(&idev->lock);
+		in6_dev_put(idev);
 		return -ENOMEM;
+	}
 
 	memset(mc, 0, sizeof(struct ifmcaddr6));
 	mc->mca_timer.function = igmp6_timer_handler;
 	mc->mca_timer.data = (unsigned long) mc;
 
-	memcpy(&mc->mca_addr, addr, sizeof(struct in6_addr));
-	mc->dev = dev;
-	atomic_set(&mc->mca_users, 1);
+	ipv6_addr_copy(&mc->mca_addr, addr);
+	mc->idev = idev;
+	mc->mca_users = 1;
+	atomic_set(&mc->mca_refcnt, 2);
+	mc->mca_lock = SPIN_LOCK_UNLOCKED;
 
-	mc->next = inet6_mcast_lst[hash];
-	inet6_mcast_lst[hash] = mc;
-
-	mc->if_next = idev->mc_list;
+	mc->next = idev->mc_list;
 	idev->mc_list = mc;
+	write_unlock_bh(&idev->lock);
 
 	igmp6_group_added(mc);
-
+	ma_put(mc);
 	return 0;
-}
-
-static void ipv6_mca_remove(struct device *dev, struct ifmcaddr6 *ma)
-{
-	struct inet6_dev *idev;
-
-	idev = ipv6_get_idev(dev);
-
-	if (idev) {
-		struct ifmcaddr6 *iter, **lnk;
-		
-		for (lnk = &idev->mc_list; (iter = *lnk) != NULL; lnk = &iter->if_next) {
-			if (iter == ma) {
-				*lnk = iter->if_next;
-				return;
-			}
-		}
-	}
 }
 
 /*
  *	device multicast group del
  */
-int ipv6_dev_mc_dec(struct device *dev, struct in6_addr *addr)
+int ipv6_dev_mc_dec(struct net_device *dev, struct in6_addr *addr)
 {
-	struct ifmcaddr6 *ma, **lnk;
-	int hash;
+	struct inet6_dev *idev;
+	struct ifmcaddr6 *ma, **map;
 
-	hash = ipv6_addr_hash(addr);
+#ifdef CONFIG_IPV6_MLD6_DEBUG
+	char abuf[128];
+	in6_ntop(addr, abuf);
 
-	for (lnk = &inet6_mcast_lst[hash]; (ma=*lnk) != NULL; lnk = &ma->next) {
-		if (ipv6_addr_cmp(&ma->mca_addr, addr) == 0 && ma->dev == dev) {
-			if (atomic_dec_and_test(&ma->mca_users)) {
+	MDBG3((KERN_DEBUG
+		"ipv6_dev_mc_dec(dev=%p(%s), addr=%s)\n",
+		dev, dev->name ? dev->name : "<null>", abuf));
+#endif
+
+	idev = in6_dev_get(dev);
+	if (idev == NULL)
+		return -ENODEV;
+
+	write_lock_bh(&idev->lock);
+	for (map = &idev->mc_list; (ma=*map) != NULL; map = &ma->next) {
+		if (ipv6_addr_cmp(&ma->mca_addr, addr) == 0) {
+			if (--ma->mca_users == 0) {
+				*map = ma->next;
+				write_unlock_bh(&idev->lock);
+
 				igmp6_group_dropped(ma);
-				*lnk = ma->next;
-				ipv6_mca_remove(dev, ma);
-				kfree(ma);
+
+				ma_put(ma);
+				in6_dev_put(idev);
+				return 0;
 			}
+			write_unlock_bh(&idev->lock);
+			in6_dev_put(idev);
 			return 0;
 		}
 	}
+	write_unlock_bh(&idev->lock);
+	in6_dev_put(idev);
 
 	return -ENOENT;
 }
@@ -287,18 +440,32 @@ int ipv6_dev_mc_dec(struct device *dev, struct in6_addr *addr)
 /*
  *	check if the interface/address pair is valid
  */
-int ipv6_chk_mcast_addr(struct device *dev, struct in6_addr *addr)
+int ipv6_chk_mcast_addr(struct net_device *dev, struct in6_addr *addr)
 {
+	struct inet6_dev *idev;
 	struct ifmcaddr6 *mc;
-	int hash;
+#ifdef CONFIG_IPV6_MLD6_DEBUG
+	char abuf[128];
+	in6_ntop(addr, abuf);
 
-	hash = ipv6_addr_hash(addr);
+	MDBG3((KERN_DEBUG
+		"ipv6_chk_mcast_addr(dev=%p(%s), addr=%s)\n",
+		dev, dev->name ? dev->name : "<null>", abuf));
+#endif
 
-	for (mc = inet6_mcast_lst[hash]; mc; mc=mc->next) {
-		if (mc->dev == dev && ipv6_addr_cmp(&mc->mca_addr, addr) == 0)
-			return 1;
+	idev = in6_dev_get(dev);
+	if (idev) {
+		read_lock_bh(&idev->lock);
+		for (mc = idev->mc_list; mc; mc=mc->next) {
+			if (ipv6_addr_cmp(&mc->mca_addr, addr) == 0) {
+				read_unlock_bh(&idev->lock);
+				in6_dev_put(idev);
+				return 1;
+			}
+		}
+		read_unlock_bh(&idev->lock);
+		in6_dev_put(idev);
 	}
-
 	return 0;
 }
 
@@ -310,126 +477,201 @@ static void igmp6_group_queried(struct ifmcaddr6 *ma, unsigned long resptime)
 {
 	unsigned long delay = resptime;
 
-	/* Do not start timer for addresses with link/host scope */
-	if (ipv6_addr_type(&ma->mca_addr)&(IPV6_ADDR_LINKLOCAL|IPV6_ADDR_LOOPBACK))
+	MDBG3((KERN_DEBUG
+		"igmp6_group_queried(ma=%p, resptime=%lu)\n",
+		ma, resptime));
+
+	/* Do not start timer for addresses with reserved/host scope */
+	if (IPV6_ADDR_MC_SCOPE(&ma->mca_addr) < IPV6_ADDR_SCOPE_LINKLOCAL ||
+	    ipv6_addr_is_ll_all_nodes(&ma->mca_addr))
 		return;
 
-	if (del_timer(&ma->mca_timer))
+	spin_lock(&ma->mca_lock);
+	if (del_timer(&ma->mca_timer)) {
+		atomic_dec(&ma->mca_refcnt);
 		delay = ma->mca_timer.expires - jiffies;
+	}
 
 	if (delay >= resptime) {
-		if (resptime)
-			delay = net_random() % resptime;
-		else
+		if (resptime) {
+			get_random_bytes(&delay, sizeof(delay));
+			delay %= resptime;
+		} else
 			delay = 1;
 	}
 
-	ma->mca_flags |= MAF_TIMER_RUNNING;
 	ma->mca_timer.expires = jiffies + delay;
-	add_timer(&ma->mca_timer);
+	if (!mod_timer(&ma->mca_timer, jiffies + delay))
+		atomic_inc(&ma->mca_refcnt);
+	spin_unlock(&ma->mca_lock);
 }
 
-int igmp6_event_query(struct sk_buff *skb, struct icmp6hdr *hdr, int len)
+int igmp6_event_query(struct sk_buff *skb)
 {
 	struct ifmcaddr6 *ma;
 	struct in6_addr *addrp;
 	unsigned long resptime;
+	struct inet6_dev *idev;
+	struct icmp6hdr *hdr;
+	int addr_type;
+#ifdef CONFIG_IPV6_MLD6_DEBUG
+	char abuf1[128], abuf2[128];
 
-	if (len < sizeof(struct icmp6hdr) + sizeof(struct in6_addr))
+	in6_ntop(&skb->nh.ipv6h->saddr, abuf1);
+	in6_ntop(&skb->nh.ipv6h->daddr, abuf2);
+	MDBG3((KERN_DEBUG
+		"igmp6_event_query(skb=%p): saddr=%s, daddr=%s\n",
+		skb, abuf1, abuf2));
+#endif
+
+	if (!pskb_may_pull(skb, sizeof(struct in6_addr)))
 		return -EINVAL;
+
+	hdr = (struct icmp6hdr*) skb->h.raw;
 
 	/* Drop queries with not link local source */
 	if (!(ipv6_addr_type(&skb->nh.ipv6h->saddr)&IPV6_ADDR_LINKLOCAL))
-		return -EINVAL;
+ 		return -EINVAL;
 
 	resptime = ntohs(hdr->icmp6_maxdelay);
+	addrp = (struct in6_addr *) (hdr + 1);
+
+#ifdef CONFIG_IPV6_MLD6_DEBUG
+	in6_ntop(addrp, abuf1);
+	MDBG3((KERN_DEBUG
+		"igmp6_event_query(): maxdelay=%lu, addr=%s\n",
+		resptime, abuf1));
+#endif
+
 	/* Translate milliseconds to jiffies */
 	resptime = (resptime<<10)/(1024000/HZ);
 
-	addrp = (struct in6_addr *) (hdr + 1);
+	addr_type = ipv6_addr_type(addrp);
 
-	if (ipv6_addr_any(addrp)) {
-		struct inet6_dev *idev;
+	if (addr_type == IPV6_ADDR_ANY ||
+	    (addr_type & IPV6_ADDR_MULTICAST) == 0)
+		goto drop;
 
-		idev = ipv6_get_idev(skb->dev);
+	idev = in6_dev_get(skb->dev);
 
-		if (idev == NULL)
-			return 0;
+	if (idev == NULL)
+		return 0;
 
-		for (ma = idev->mc_list; ma; ma=ma->if_next)
+	read_lock(&idev->lock);
+	if (addr_type == IPV6_ADDR_ANY) {
+		for (ma = idev->mc_list; ma; ma=ma->next)
 			igmp6_group_queried(ma, resptime);
 	} else {
-		int hash = ipv6_addr_hash(addrp);
-
-		for (ma = inet6_mcast_lst[hash]; ma; ma=ma->next) {
-			if (ma->dev == skb->dev &&
-			    ipv6_addr_cmp(addrp, &ma->mca_addr) == 0) {
+		for (ma = idev->mc_list; ma; ma=ma->next) {
+			if (ipv6_addr_cmp(addrp, &ma->mca_addr) == 0) {
 				igmp6_group_queried(ma, resptime);
 				break;
 			}
 		}
 	}
-
+	read_unlock(&idev->lock);
+	in6_dev_put(idev);
+  drop:
 	return 0;
 }
 
 
-int igmp6_event_report(struct sk_buff *skb, struct icmp6hdr *hdr, int len)
+int igmp6_event_report(struct sk_buff *skb)
 {
 	struct ifmcaddr6 *ma;
 	struct in6_addr *addrp;
-	struct device *dev;
-	int hash;
+	struct inet6_dev *idev;
+	struct icmp6hdr *hdr;
+#ifdef CONFIG_IPV6_MLD6_DEBUG
+	char abuf1[128], abuf2[128];
+	unsigned long resptime;
+
+	in6_ntop(&skb->nh.ipv6h->saddr, abuf1);
+	in6_ntop(&skb->nh.ipv6h->daddr, abuf2);
+	MDBG((KERN_DEBUG
+		"igmp6_event_report(skb=%p): saddr=%s, daddr=%s\n",
+		skb, abuf1, abuf2));
+#endif
 
 	/* Our own report looped back. Ignore it. */
 	if (skb->pkt_type == PACKET_LOOPBACK)
 		return 0;
 
-	if (len < sizeof(struct icmp6hdr) + sizeof(struct in6_addr))
+	if (!pskb_may_pull(skb, sizeof(struct in6_addr)))
 		return -EINVAL;
+
+	hdr = (struct icmp6hdr*) skb->h.raw;
 
 	/* Drop reports with not link local source */
 	if (!(ipv6_addr_type(&skb->nh.ipv6h->saddr)&IPV6_ADDR_LINKLOCAL))
 		return -EINVAL;
 
+#ifdef CONFIG_IPV6_MLD6_DEBUG
+	resptime = ntohs(hdr->icmp6_maxdelay);
+#endif
 	addrp = (struct in6_addr *) (hdr + 1);
 
-	dev = skb->dev;
+#ifdef CONFIG_IPV6_MLD6_DEBUG
+	in6_ntop(addrp, abuf1);
+	MDBG3((KERN_DEBUG
+		"igmp6_event_report(): maxdelay=%lu, addr=%s\n",
+		resptime, abuf1));
+#endif
+
+	if (!ipv6_addr_is_multicast(addrp))
+		goto drop;
+
+	idev = in6_dev_get(skb->dev);
+	if (idev == NULL)
+		return -ENODEV;
 
 	/*
 	 *	Cancel the timer for this group
 	 */
 
-	hash = ipv6_addr_hash(addrp);
-
-	for (ma = inet6_mcast_lst[hash]; ma; ma=ma->next) {
-		if ((ma->dev == dev) && ipv6_addr_cmp(&ma->mca_addr, addrp) == 0) {
-			if (ma->mca_flags & MAF_TIMER_RUNNING) {
-				del_timer(&ma->mca_timer);
-				ma->mca_flags &= ~MAF_TIMER_RUNNING;
-			}
-
-			ma->mca_flags &= ~MAF_LAST_REPORTER;
+	read_lock(&idev->lock);
+	for (ma = idev->mc_list; ma; ma=ma->next) {
+		if (ipv6_addr_cmp(&ma->mca_addr, addrp) == 0) {
+			spin_lock(&ma->mca_lock);
+			if (del_timer(&ma->mca_timer))
+				atomic_dec(&ma->mca_refcnt);
+#ifndef CONFIG_IPV6_MLD6_NO_SUPPRESS_DONE
+			ma->mca_flags &= ~(MAF_LAST_REPORTER|MAF_TIMER_RUNNING);
+#else
+			ma->mca_flags &= ~MAF_TIMER_RUNNING;
+#endif
+			spin_unlock(&ma->mca_lock);
 			break;
 		}
 	}
-
+	read_unlock(&idev->lock);
+	in6_dev_put(idev);
+  drop:
 	return 0;
 }
 
-void igmp6_send(struct in6_addr *addr, struct device *dev, int type)
+void igmp6_send(struct in6_addr *addr, struct net_device *dev, int type)
 {
 	struct sock *sk = igmp6_socket->sk;
         struct sk_buff *skb;
+	struct inet6_dev *idev;
         struct icmp6hdr *hdr;
-	struct inet6_ifaddr *ifp;
 	struct in6_addr *snd_addr;
 	struct in6_addr *addrp;
+	struct in6_addr addr_buf;
 	struct in6_addr all_routers;
 	int err, len, payload_len, full_len;
 	u8 ra[8] = { IPPROTO_ICMPV6, 0,
-		     IPV6_TLV_ROUTERALERT, 0, 0, 0,
+		     IPV6_TLV_ROUTERALERT, 2, 0, 0,
 		     IPV6_TLV_PADN, 0 };
+#ifdef CONFIG_IPV6_MLD6_DEBUG
+	char abuf[128];
+	in6_ntop(addr, abuf);
+
+	MDBG3((KERN_DEBUG
+		"igmp6_send(addr=%s, dev=%p(%s), type=%d)\n",
+		abuf, dev, dev->name ? dev->name :"<null>", type));
+#endif
 
 	snd_addr = addr;
 	if (type == ICMPV6_MGM_REDUCTION) {
@@ -441,7 +683,7 @@ void igmp6_send(struct in6_addr *addr, struct device *dev, int type)
 	payload_len = len + sizeof(ra);
 	full_len = sizeof(struct ipv6hdr) + payload_len;
 
-	skb = sock_alloc_send_skb(sk, dev->hard_header_len + full_len + 15, 0, 0, &err);
+	skb = sock_alloc_send_skb(sk, dev->hard_header_len + full_len + 15, 0, &err);
 
 	if (skb == NULL)
 		return;
@@ -450,20 +692,17 @@ void igmp6_send(struct in6_addr *addr, struct device *dev, int type)
 	if (dev->hard_header) {
 		unsigned char ha[MAX_ADDR_LEN];
 		ndisc_mc_map(snd_addr, ha, dev, 1);
-		dev->hard_header(skb, dev, ETH_P_IPV6, ha, NULL, full_len);
+		if (dev->hard_header(skb, dev, ETH_P_IPV6, ha, NULL, full_len) < 0)
+			goto out;
 	}
 
-	ifp = ipv6_get_lladdr(dev);
-
-	if (ifp == NULL) {
-#if MCAST_DEBUG >= 1
-		printk(KERN_DEBUG "igmp6: %s no linklocal address\n",
-		       dev->name);
-#endif
-		return;
+	if (ipv6_get_lladdr(dev, &addr_buf)) {
+		MDBG1((KERN_WARNING "igmp6: %s no linklocal address\n",
+		       dev->name));
+		goto out;
 	}
 
-	ip6_nd_hdr(sk, skb, dev, &ifp->addr, snd_addr, NEXTHDR_HOP, payload_len);
+	ip6_nd_hdr(sk, skb, dev, &addr_buf, snd_addr, NEXTHDR_HOP, payload_len);
 
 	memcpy(skb_put(skb, sizeof(ra)), ra, sizeof(ra));
 
@@ -474,65 +713,101 @@ void igmp6_send(struct in6_addr *addr, struct device *dev, int type)
 	addrp = (struct in6_addr *) skb_put(skb, sizeof(struct in6_addr));
 	ipv6_addr_copy(addrp, addr);
 
-	hdr->icmp6_cksum = csum_ipv6_magic(&ifp->addr, snd_addr, len,
+	hdr->icmp6_cksum = csum_ipv6_magic(&addr_buf, snd_addr, len,
 					   IPPROTO_ICMPV6,
 					   csum_partial((__u8 *) hdr, len, 0));
 
 	dev_queue_xmit(skb);
+	idev = in6_dev_get(dev);
 	if (type == ICMPV6_MGM_REDUCTION)
-		icmpv6_statistics.Icmp6OutGroupMembReductions++;
+		ICMP6_INC_STATS(idev,Icmp6OutGroupMembReductions);
 	else
-		icmpv6_statistics.Icmp6OutGroupMembResponses++;
-	icmpv6_statistics.Icmp6OutMsgs++;
+		ICMP6_INC_STATS(idev,Icmp6OutGroupMembResponses);
+	ICMP6_INC_STATS(idev,Icmp6OutMsgs);
+	if (idev)
+		in6_dev_put(idev);
+	return;
+
+out:
+	kfree_skb(skb);
 }
 
 static void igmp6_join_group(struct ifmcaddr6 *ma)
 {
 	unsigned long delay;
-	int addr_type;
+#ifdef CONFIG_IPV6_MLD6_DEBUG
+	char abuf[128];
+	in6_ntop(&ma->mca_addr, abuf);
 
-	addr_type = ipv6_addr_type(&ma->mca_addr);
+	MDBG3((KERN_DEBUG
+		"igmp6_join_group(ma=%p): mca_addr=%s\n",
+		ma, abuf));
+#endif
 
-	if ((addr_type & (IPV6_ADDR_LINKLOCAL|IPV6_ADDR_LOOPBACK)))
+	if (IPV6_ADDR_MC_SCOPE(&ma->mca_addr) < IPV6_ADDR_SCOPE_LINKLOCAL ||
+	    ipv6_addr_is_ll_all_nodes(&ma->mca_addr))
 		return;
 
-	igmp6_send(&ma->mca_addr, ma->dev, ICMPV6_MGM_REPORT);
+	igmp6_send(&ma->mca_addr, ma->idev->dev, ICMPV6_MGM_REPORT);
 
-	delay = net_random() % IGMP6_UNSOLICITED_IVAL;
-	start_bh_atomic();
-	if (del_timer(&ma->mca_timer))
+	get_random_bytes(&delay, sizeof(delay));
+	delay %= IGMP6_UNSOLICITED_IVAL;
+
+	spin_lock_bh(&ma->mca_lock);
+	if (del_timer(&ma->mca_timer)) {
+		atomic_dec(&ma->mca_refcnt);
 		delay = ma->mca_timer.expires - jiffies;
+	}
 
-	ma->mca_timer.expires = jiffies + delay;
-
-	add_timer(&ma->mca_timer);
+	if (!mod_timer(&ma->mca_timer, jiffies + delay))
+		atomic_inc(&ma->mca_refcnt);
 	ma->mca_flags |= MAF_TIMER_RUNNING | MAF_LAST_REPORTER;
-	end_bh_atomic();
+	spin_unlock_bh(&ma->mca_lock);
 }
 
 static void igmp6_leave_group(struct ifmcaddr6 *ma)
 {
-	int addr_type;
+#ifdef CONFIG_IPV6_MLD6_DEBUG
+	char abuf[128];
+	in6_ntop(&ma->mca_addr, abuf);
 
-	addr_type = ipv6_addr_type(&ma->mca_addr);
+	MDBG3((KERN_DEBUG
+		"igmp6_leave_group(ma=%p): mca_addr=%s\n",
+		ma, abuf));
+#endif
 
-	if ((addr_type & IPV6_ADDR_LINKLOCAL))
+	if (IPV6_ADDR_MC_SCOPE(&ma->mca_addr) < IPV6_ADDR_SCOPE_LINKLOCAL ||
+	    ipv6_addr_is_ll_all_nodes(&ma->mca_addr))
 		return;
 
 	if (ma->mca_flags & MAF_LAST_REPORTER)
-		igmp6_send(&ma->mca_addr, ma->dev, ICMPV6_MGM_REDUCTION);
+		igmp6_send(&ma->mca_addr, ma->idev->dev, ICMPV6_MGM_REDUCTION);
 
-	if (ma->mca_flags & MAF_TIMER_RUNNING)
-		del_timer(&ma->mca_timer);
+	spin_lock_bh(&ma->mca_lock);
+	if (del_timer(&ma->mca_timer))
+		atomic_dec(&ma->mca_refcnt);
+	spin_unlock_bh(&ma->mca_lock);
 }
 
 void igmp6_timer_handler(unsigned long data)
 {
 	struct ifmcaddr6 *ma = (struct ifmcaddr6 *) data;
+#ifdef CONFIG_IPV6_MLD6_DEBUG
+	char abuf[128];
+	in6_ntop(&ma->mca_addr, abuf);
 
+	MDBG3((KERN_DEBUG
+		"igmp6_timer_handler(ma=%p): mca_addr=%s\n", 
+		ma, abuf));
+#endif
+
+	igmp6_send(&ma->mca_addr, ma->idev->dev, ICMPV6_MGM_REPORT);
+
+	spin_lock(&ma->mca_lock);
 	ma->mca_flags |=  MAF_LAST_REPORTER;
-	igmp6_send(&ma->mca_addr, ma->dev, ICMPV6_MGM_REPORT);
 	ma->mca_flags &= ~MAF_TIMER_RUNNING;
+	spin_unlock(&ma->mca_lock);
+	ma_put(ma);
 }
 
 /* Device going down */
@@ -540,35 +815,42 @@ void igmp6_timer_handler(unsigned long data)
 void ipv6_mc_down(struct inet6_dev *idev)
 {
 	struct ifmcaddr6 *i;
-	struct in6_addr maddr;
+
+	MDBG3((KERN_DEBUG
+		"ipv6_mc_down(idev=%p)\n", idev));
 
 	/* Withdraw multicast list */
 
-	for (i = idev->mc_list; i; i=i->if_next)
+	read_lock_bh(&idev->lock);
+	for (i = idev->mc_list; i; i=i->next)
 		igmp6_group_dropped(i);
-
-	/* Delete all-nodes address. */
-
-	ipv6_addr_all_nodes(&maddr);
-	ipv6_dev_mc_dec(idev->dev, &maddr);
+	read_unlock_bh(&idev->lock);
 }
+
 
 /* Device going up */
 
 void ipv6_mc_up(struct inet6_dev *idev)
 {
 	struct ifmcaddr6 *i;
-	struct in6_addr maddr;
-
-	/* Add all-nodes address. */
-
-	ipv6_addr_all_nodes(&maddr);
-	ipv6_dev_mc_inc(idev->dev, &maddr);
 
 	/* Install multicast list, except for all-nodes (already installed) */
 
-	for (i = idev->mc_list; i; i=i->if_next)
+	read_lock_bh(&idev->lock);
+	for (i = idev->mc_list; i; i=i->next)
 		igmp6_group_added(i);
+	read_unlock_bh(&idev->lock);
+}
+
+/* IPv6 device initialization. */
+
+void ipv6_mc_init_dev(struct inet6_dev *idev)
+{
+	struct in6_addr maddr;
+
+	/* Add all-nodes address. */
+	ipv6_addr_all_nodes(&maddr);
+	ipv6_dev_mc_inc(idev->dev, &maddr);
 }
 
 /*
@@ -578,12 +860,26 @@ void ipv6_mc_up(struct inet6_dev *idev)
 void ipv6_mc_destroy_dev(struct inet6_dev *idev)
 {
 	struct ifmcaddr6 *i;
+	struct in6_addr maddr;
 
+	MDBG3((KERN_DEBUG
+		"ipv6_mc_destroy_dev(idev=%p)\n", idev));
+
+	/* Delete all-nodes address. */
+	ipv6_addr_all_nodes(&maddr);
+	ipv6_dev_mc_dec(idev->dev, &maddr);
+
+	write_lock_bh(&idev->lock);
 	while ((i = idev->mc_list) != NULL) {
-		idev->mc_list = i->if_next;
+		idev->mc_list = i->next;
+		write_unlock_bh(&idev->lock);
+
 		igmp6_group_dropped(i);
-		kfree(i);
+		ma_put(i);
+
+		write_lock_bh(&idev->lock);
 	}
+	write_unlock_bh(&idev->lock);
 }
 
 #ifdef CONFIG_PROC_FS
@@ -593,15 +889,17 @@ static int igmp6_read_proc(char *buffer, char **start, off_t offset,
 	off_t pos=0, begin=0;
 	struct ifmcaddr6 *im;
 	int len=0;
-	struct device *dev;
+	struct net_device *dev;
 	
+	read_lock(&dev_base_lock);
 	for (dev = dev_base; dev; dev = dev->next) {
 		struct inet6_dev *idev;
 
-		if ((idev = ipv6_get_idev(dev)) == NULL)
+		if ((idev = in6_dev_get(dev)) == NULL)
 			continue;
 
-		for (im = idev->mc_list; im; im = im->if_next) {
+		read_lock_bh(&idev->lock);
+		for (im = idev->mc_list; im; im = im->next) {
 			int i;
 
 			len += sprintf(buffer+len,"%-4d %-15s ", dev->ifindex, dev->name);
@@ -611,7 +909,7 @@ static int igmp6_read_proc(char *buffer, char **start, off_t offset,
 
 			len+=sprintf(buffer+len,
 				     " %5d %08X %ld\n",
-				     atomic_read(&im->mca_users),
+				     im->mca_users,
 				     im->mca_flags,
 				     (im->mca_flags&MAF_TIMER_RUNNING) ? im->mca_timer.expires-jiffies : 0);
 
@@ -620,33 +918,39 @@ static int igmp6_read_proc(char *buffer, char **start, off_t offset,
 				len=0;
 				begin=pos;
 			}
-			if (pos > offset+length)
+			if (pos > offset+length) {
+				read_unlock_bh(&idev->lock);
+				in6_dev_put(idev);
 				goto done;
+			}
 		}
+		read_unlock_bh(&idev->lock);
+		in6_dev_put(idev);
 	}
 	*eof = 1;
 
 done:
+	read_unlock(&dev_base_lock);
+
 	*start=buffer+(offset-begin);
 	len-=(offset-begin);
 	if(len>length)
 		len=length;
+	if (len<0)
+		len=0;
 	return len;
 }
 #endif
 
-__initfunc(int igmp6_init(struct net_proto_family *ops))
+int __init igmp6_init(struct net_proto_family *ops)
 {
-#ifdef CONFIG_PROC_FS
-	struct proc_dir_entry *ent;
-#endif
 	struct sock *sk;
 	int err;
 
 	igmp6_socket = sock_alloc();
 	if (igmp6_socket == NULL) {
-		printk(KERN_ERR
-		       "Failed to create the IGMP6 control socket.\n");
+		MDBG1((KERN_ERR
+		       "Failed to create the IGMP6 control socket.\n"));
 		return -1;
 	}
 	igmp6_socket->inode->i_uid = 0;
@@ -654,9 +958,9 @@ __initfunc(int igmp6_init(struct net_proto_family *ops))
 	igmp6_socket->type = SOCK_RAW;
 
 	if((err = ops->create(igmp6_socket, IPPROTO_ICMPV6)) < 0) {
-		printk(KERN_DEBUG 
+		MDBG1((KERN_ERR
 		       "Failed to initialize the IGMP6 control socket (err %d).\n",
-		       err);
+		       err));
 		sock_release(igmp6_socket);
 		igmp6_socket = NULL; /* For safety. */
 		return err;
@@ -664,18 +968,16 @@ __initfunc(int igmp6_init(struct net_proto_family *ops))
 
 	sk = igmp6_socket->sk;
 	sk->allocation = GFP_ATOMIC;
-	sk->num = 256;			/* Don't receive any data */
+	sk->prot->unhash(sk);
 
 	sk->net_pinfo.af_inet6.hop_limit = 1;
 #ifdef CONFIG_PROC_FS
-	ent = create_proc_entry("net/igmp6", 0, 0);
-	ent->read_proc = igmp6_read_proc;
+	create_proc_read_entry("net/igmp6", 0, 0, igmp6_read_proc, NULL);
 #endif
 
 	return 0;
 }
 
-#ifdef MODULE
 void igmp6_cleanup(void)
 {
 	sock_release(igmp6_socket);
@@ -684,4 +986,3 @@ void igmp6_cleanup(void)
 	remove_proc_entry("net/igmp6", 0);
 #endif
 }
-#endif

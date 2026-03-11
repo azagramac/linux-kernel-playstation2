@@ -7,7 +7,7 @@
  *  Public License Version 2. See the file "COPYING" in the main
  *  directory of this archive for more details.
  *
- * $Id: pad.h,v 1.4.6.1 2001/09/19 10:08:22 takemura Exp $
+ * $Id: pad.h,v 1.1.2.3 2002/10/10 08:41:52 inamoto Exp $
  */
 
 #include <asm/ps2/sbcall.h>
@@ -25,6 +25,10 @@
 #define PadReqStateFaild	(1)
 #define PadReqStateFailed	(1)
 #define PadReqStateBusy		(2)
+
+#define PS2PAD_NPORTS            2
+#define PS2PAD_NSLOTS            1 /* currently, we doesn't support multitap */
+#define PS2PAD_MAXNPADS          8
 
 struct ps2pad_libctx {
 	int port, slot;

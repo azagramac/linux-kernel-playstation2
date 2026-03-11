@@ -1,24 +1,22 @@
 /*
- *  linux/drivers/char/pcxe.c
+ *  linux/drivers/char/pcxx.c
  * 
  *  Written by Troy De Jongh, November, 1994
  *
  *  Copyright (C) 1994,1995 Troy De Jongh
  *  This software may be used and distributed according to the terms 
- *  of the GNU Public License.
+ *  of the GNU General Public License.
  *
  *  This driver is for the DigiBoard PC/Xe and PC/Xi line of products.
  *
  *  This driver does NOT support DigiBoard's fastcook FEP option and
  *  does not support the transparent print (i.e. digiprint) option.
  *
- * This Driver is currently maintained by Christoph Lameter (clameter@fuller.edu)
- * Please contact the mailing list for problems first. 
+ * This Driver is currently maintained by Christoph Lameter (christoph@lameter.com)
  *
- * Sources of Information:
- * 1. The Linux Digiboard Page at http://private.fuller.edu/clameter/digi.html
- * 2. The Linux Digiboard Mailing list at digiboard@list.fuller.edu
- *    (Simply write a message to introduce yourself to subscribe)
+ * Please contact digi for support issues at digilnux@dgii.com.
+ * Some more information can be found at
+ * http://lameter.com/digi.
  *
  *  1.5.2 Fall 1995 Bug fixes by David Nugent
  *  1.5.3 March 9, 1996 Christoph Lameter: Fixed 115.2K Support. Memory
@@ -39,16 +37,14 @@
  *              verbose messages to assist user during card configuration.
  *              Currently only tested on a PC/Xi card, but should work on Xe
  *              and Xeve also.
+ *  1.6.2 August, 7, 2000: Arnaldo Carvalho de Melo <acme@conectiva.com.br>
+ *  		get rid of panics, release previously allocated resources
+ *  1.6.3 August, 23, 2000: Arnaldo Carvalho de Melo <acme@conectiva.com.br>
+ *  		cleaned up wrt verify_area.
+ *              Christoph Lameter: Update documentation, email addresses
+ *              and URLs. Remove some obsolete code.
  *
  */
-
-#undef SPEED_HACK
-/* If you define SPEED_HACK then you get the following Baudrate translation
-   19200 = 57600
-   38400 = 115K
-   The driver supports the native 57.6K and 115K Baudrates under Linux, but
-   some distributions like Slackware 3.0 don't like these high baudrates.
-*/
 
 #include <linux/module.h>
 #include <linux/mm.h>
@@ -67,8 +63,7 @@
 #include <linux/delay.h>
 #include <linux/serial.h>
 #include <linux/tty_driver.h>
-#include <linux/malloc.h>
-#include <linux/string.h>
+#include <linux/slab.h>
 #include <linux/init.h>
 #include <linux/version.h>
 
@@ -80,8 +75,9 @@
 #include <asm/io.h>
 #include <asm/uaccess.h>
 #include <asm/bitops.h>
+#include <asm/semaphore.h>
 
-#define VERSION 	"1.6.1"
+#define VERSION 	"1.6.3"
 
 #include "digi.h"
 #include "fep.h"
@@ -117,6 +113,7 @@ static int numports[]     = {0, 0, 0, 0};
 # if (LINUX_VERSION_CODE > 0x020111)
 MODULE_AUTHOR("Bernhard Kaindl");
 MODULE_DESCRIPTION("Digiboard PC/X{i,e,eve} driver");
+MODULE_LICENSE("GPL");
 MODULE_PARM(verbose,     "i");
 MODULE_PARM(debug,       "i");
 MODULE_PARM(io,          "1-4i");
@@ -151,9 +148,11 @@ struct tty_driver pcxe_driver;
 struct tty_driver pcxe_callout;
 static int pcxe_refcount;
 
+static struct timer_list pcxx_timer;
+
 DECLARE_TASK_QUEUE(tq_pcxx);
 
-static void pcxxpoll(void);
+static void pcxxpoll(unsigned long dummy);
 static void pcxxdelay(int);
 static void fepcmd(struct channel *, int, int, int, int, int);
 static void pcxe_put_char(struct tty_struct *, unsigned char);
@@ -191,6 +190,30 @@ static inline void assertmemoff(struct channel *ch);
 #define TZ_BUFSZ 4096
 
 /* function definitions */
+
+/*****************************************************************************/
+
+static void cleanup_board_resources(void)
+{
+	int crd, i;
+	struct board_info *bd;
+	struct channel *ch;
+
+        for(crd = 0; crd < numcards; crd++) {
+                bd = &boards[crd];
+		ch = digi_channels + bd->first_minor;
+
+		if (bd->region)
+			release_region(bd->port, 4);
+
+		for(i = 0; i < bd->numports; i++, ch++)
+			if (ch->tmp_buf)
+				kfree(ch->tmp_buf);
+	}
+}
+
+/*****************************************************************************/
+
 #ifdef MODULE
 
 /*
@@ -207,18 +230,13 @@ void cleanup_module()
 {
 
 	unsigned long	flags;
-	int crd, i;
 	int e1, e2;
-	struct board_info *bd;
-	struct channel *ch;
 
 	printk(KERN_NOTICE "Unloading PC/Xx version %s\n", VERSION);
 
 	save_flags(flags);
 	cli();
-	timer_active &= ~(1 << DIGI_TIMER);
-	timer_table[DIGI_TIMER].fn = NULL;
-	timer_table[DIGI_TIMER].expires = 0;
+	del_timer_sync(&pcxx_timer);
 	remove_bh(DIGI_BH);
 
 	if ((e1 = tty_unregister_driver(&pcxe_driver)))
@@ -226,14 +244,7 @@ void cleanup_module()
 	if ((e2 = tty_unregister_driver(&pcxe_callout)))
 		printk("SERIAL: failed to unregister callout driver (%d)\n",e2);
 
-	for(crd=0; crd < numcards; crd++) {
-		bd = &boards[crd];
-		ch = digi_channels+bd->first_minor;
-		for(i=0; i < bd->numports; i++, ch++) {
-			kfree(ch->tmp_buf);
-		}
-		release_region(bd->port, 4);
-	}
+	cleanup_board_resources();
 	kfree(digi_channels);
 	kfree(pcxe_termios_locked);
 	kfree(pcxe_termios);
@@ -327,7 +338,7 @@ static void pcxx_error(int line, char *msg)
 
 static int pcxx_waitcarrier(struct tty_struct *tty,struct file *filp,struct channel *info)
 {
-	struct wait_queue wait = { current, NULL };
+	DECLARE_WAITQUEUE(wait, current);
 	int	retval = 0;
 	int	do_clocal = 0;
 
@@ -357,7 +368,7 @@ static int pcxx_waitcarrier(struct tty_struct *tty,struct file *filp,struct chan
 			memoff(info);
 		}
 		sti();
-		current->state = TASK_INTERRUPTIBLE;
+		set_current_state(TASK_INTERRUPTIBLE);
 		if(tty_hung_up_p(filp) || (info->asyncflags & ASYNC_INITIALIZED) == 0) {
 			if(info->asyncflags & ASYNC_HUP_NOTIFY)
 				retval = -EAGAIN;
@@ -620,7 +631,7 @@ static void pcxe_close(struct tty_struct * tty, struct file * filp)
 ** worth noting that while I'm not sure what this hunk of code is supposed
 ** to do, it is not present in the serial.c driver.  Hmmm.  If you know,
 ** please send me a note.  brian@ilinx.com
-** Don't know either what this is supposed to do clameter@waterf.org.
+** Don't know either what this is supposed to do christoph@lameter.com.
 */
 		if(tty->ldisc.num != ldiscs[N_TTY].num) {
 			if(tty->ldisc.close)
@@ -675,7 +686,6 @@ static int pcxe_write(struct tty_struct * tty, int from_user, const unsigned cha
 	int total, remain, size, stlen;
 	unsigned int head, tail;
 	unsigned long flags;
-
 	/* printk("Entering pcxe_write()\n"); */
 
 	if ((ch=chan(tty))==NULL)
@@ -686,6 +696,7 @@ static int pcxe_write(struct tty_struct * tty, int from_user, const unsigned cha
 
 	if (from_user) {
 
+		down(&ch->tmp_buf_sem);
 		save_flags(flags);
 		cli();
 		globalwinon(ch);
@@ -693,20 +704,21 @@ static int pcxe_write(struct tty_struct * tty, int from_user, const unsigned cha
 		/* It seems to be necessary to make sure that the value is stable here somehow
 		   This is a rather odd pice of code here. */
 		do
-		{ tail = bc->tout;
+		{
+			tail = bc->tout;
 		} while (tail != bc->tout);
 		
 		tail &= (size - 1);
 		stlen = (head >= tail) ? (size - (head - tail) - 1) : (tail - head - 1);
 		count = MIN(stlen, count);
-		if (count) {
-			if (verify_area(VERIFY_READ, (char*)buf, count))
-				count=0;
-			else copy_from_user(ch->tmp_buf, buf, count);
-		}
-		buf = ch->tmp_buf;
 		memoff(ch);
 		restore_flags(flags);
+
+		if (count)
+			if (copy_from_user(ch->tmp_buf, buf, count))
+				count = 0;
+
+		buf = ch->tmp_buf;
 	}
 
 	/*
@@ -754,6 +766,9 @@ static int pcxe_write(struct tty_struct * tty, int from_user, const unsigned cha
 	}
 	memoff(ch);
 	restore_flags(flags);
+	
+	if(from_user)
+		up(&ch->tmp_buf_sem);
 
 	return(total);
 }
@@ -895,7 +910,7 @@ static void pcxe_flush_chars(struct tty_struct *tty)
  * Driver setup function when linked into the kernel to optionally parse multible
  * "digi="-lines and initialize the driver at boot time. No probing.
  */
-__initfunc(void pcxx_setup(char *str, int *ints))
+void __init pcxx_setup(char *str, int *ints)
 {
 
 	struct board_info board;
@@ -1086,10 +1101,11 @@ __initfunc(void pcxx_setup(char *str, int *ints))
  * function to initialize the driver with the given parameters, which are either
  * the default values from this file or the parameters given at boot.
  */
-__initfunc(int pcxe_init(void))
+int __init pcxe_init(void)
 {
 	ulong memory_seg=0, memory_size=0;
 	int lowwater, enabled_cards=0, i, crd, shrinkmem=0, topwin = 0xff00L, botwin=0x100L;
+	int ret = -ENOMEM;
 	unchar *fepos, *memaddr, *bios, v;
 	volatile struct global_data *gd;
 	volatile struct board_chan *bc;
@@ -1099,7 +1115,7 @@ __initfunc(int pcxe_init(void))
 	printk(KERN_NOTICE "Digiboard PC/X{i,e,eve} driver v%s\n", VERSION);
 
 #ifdef MODULE
-	for (i = 0; i < 4; i++) {
+	for (i = 0; i < MAX_DIGI_BOARDS; i++) {
 		if (io[i]) {
 			numcards = 0;
 			break;
@@ -1108,7 +1124,7 @@ __initfunc(int pcxe_init(void))
 	if (numcards == 0) {
 		int first_minor = 0;
 
-		for (i = 0; i < 4; i++) {
+		for (i = 0; i < MAX_DIGI_BOARDS; i++) {
 			if (io[i] == 0) {
 				boards[i].port    = 0;
 				boards[i].status  = DISABLED;
@@ -1139,6 +1155,7 @@ __initfunc(int pcxe_init(void))
 			else
 				boards[i].numports  = 16;
 
+			boards[i].region = NULL;
 			first_minor += boards[i].numports;
 		}
 	}
@@ -1178,30 +1195,37 @@ __initfunc(int pcxe_init(void))
 	 * unused spaces.
 	 */
 	digi_channels = kmalloc(sizeof(struct channel) * nbdevs, GFP_KERNEL);
-	if (!digi_channels)
-		panic("Unable to allocate digi_channel struct");
+	if (!digi_channels) {
+		printk(KERN_ERR "Unable to allocate digi_channel struct\n");
+		return -ENOMEM;
+	}
 	memset(digi_channels, 0, sizeof(struct channel) * nbdevs);
 
 	pcxe_table =  kmalloc(sizeof(struct tty_struct *) * nbdevs, GFP_KERNEL);
-	if (!pcxe_table)
-		panic("Unable to allocate pcxe_table struct");
+	if (!pcxe_table) {
+		printk(KERN_ERR "Unable to allocate pcxe_table struct\n");
+		goto cleanup_digi_channels;
+	}
 	memset(pcxe_table, 0, sizeof(struct tty_struct *) * nbdevs);
 
 	pcxe_termios = kmalloc(sizeof(struct termios *) * nbdevs, GFP_KERNEL);
-	if (!pcxe_termios)
-		panic("Unable to allocate pcxe_termios struct");
+	if (!pcxe_termios) {
+		printk(KERN_ERR "Unable to allocate pcxe_termios struct\n");
+		goto cleanup_pcxe_table;
+	}
 	memset(pcxe_termios,0,sizeof(struct termios *)*nbdevs);
 
 	pcxe_termios_locked = kmalloc(sizeof(struct termios *) * nbdevs, GFP_KERNEL);
-	if (!pcxe_termios_locked)
-		panic("Unable to allocate pcxe_termios_locked struct");
+	if (!pcxe_termios_locked) {
+		printk(KERN_ERR "Unable to allocate pcxe_termios_locked struct\n");
+		goto cleanup_pcxe_termios;
+	}
 	memset(pcxe_termios_locked,0,sizeof(struct termios *)*nbdevs);
 
 	init_bh(DIGI_BH,do_pcxe_bh);
-	enable_bh(DIGI_BH);
 
-	timer_table[DIGI_TIMER].fn = pcxxpoll;
-	timer_table[DIGI_TIMER].expires = 0;
+	init_timer(&pcxx_timer);
+	pcxx_timer.function = pcxxpoll;
 
 	memset(&pcxe_driver, 0, sizeof(struct tty_driver));
 	pcxe_driver.magic = TTY_DRIVER_MAGIC;
@@ -1513,7 +1537,13 @@ load_fep:
 		if((bd->type == PCXEVE) && (*(ushort *)((ulong)memaddr+NPORT) < 3))
 			shrinkmem = 1;
 
-		request_region(bd->port, 4, "PC/Xx");
+		bd->region = request_region(bd->port, 4, "PC/Xx");
+
+		if (!bd->region) {
+			printk(KERN_ERR "I/O port 0x%x is already used\n", bd->port);
+			ret = -EBUSY;
+			goto cleanup_boards;
+		}
 
 		for(i=0; i < bd->numports; i++, ch++, bc++) {
 			if(((ushort *)((ulong)memaddr + PORTBASE))[i] == 0) {
@@ -1563,6 +1593,13 @@ load_fep:
 			ch->txbufsize = bc->tmax + 1;
 			ch->rxbufsize = bc->rmax + 1;
 			ch->tmp_buf = kmalloc(ch->txbufsize,GFP_KERNEL);
+			init_MUTEX(&ch->tmp_buf_sem);
+
+			if (!ch->tmp_buf) {
+				printk(KERN_ERR "Unable to allocate memory for temp buffers\n");
+				goto cleanup_boards;
+			}
+
 			lowwater = ch->txbufsize >= 2000 ? 1024 : ch->txbufsize/2;
 			fepcmd(ch, STXLWATER, lowwater, 0, 10, 0);
 			fepcmd(ch, SRXLWATER, ch->rxbufsize/4, 0, 10, 0);
@@ -1589,8 +1626,8 @@ load_fep:
 			ch->blocked_open = 0;
 			ch->callout_termios = pcxe_callout.init_termios;
 			ch->normal_termios = pcxe_driver.init_termios;
-			ch->open_wait = 0;
-			ch->close_wait = 0;
+			init_waitqueue_head(&ch->open_wait);
+			init_waitqueue_head(&ch->close_wait);
 			ch->asyncflags = 0;
 		}
 
@@ -1609,28 +1646,42 @@ load_fep:
 
 	if (enabled_cards <= 0) {
 		printk(KERN_NOTICE "PC/Xx: No cards enabled, no driver.\n");
-		return -EIO;
+		ret = -EIO;
+		goto cleanup_boards;
 	}
 
-	if(tty_register_driver(&pcxe_driver))
-		panic("Couldn't register PC/Xe driver");
+	ret = tty_register_driver(&pcxe_driver);
+	if(ret) {
+		printk(KERN_ERR "Couldn't register PC/Xe driver\n");
+		goto cleanup_boards;
+	}
 
-	if(tty_register_driver(&pcxe_callout))
-		panic("Couldn't register PC/Xe callout");
+	ret = tty_register_driver(&pcxe_callout);
+	if(ret) {
+		printk(KERN_ERR "Couldn't register PC/Xe callout\n");
+		goto cleanup_pcxe_driver;
+	}
 
 	/*
 	 * Start up the poller to check for events on all enabled boards
 	 */
-	timer_active |= 1 << DIGI_TIMER;
+	mod_timer(&pcxx_timer, HZ/25);
 
 	if (verbose)
 		printk(KERN_NOTICE "PC/Xx: Driver with %d card(s) ready.\n", enabled_cards);
 
 	return 0;
+cleanup_pcxe_driver:	tty_unregister_driver(&pcxe_driver);
+cleanup_boards:		cleanup_board_resources();
+			kfree(pcxe_termios_locked);
+cleanup_pcxe_termios:	kfree(pcxe_termios);
+cleanup_pcxe_table:	kfree(pcxe_table);
+cleanup_digi_channels:	kfree(digi_channels);
+	return ret;
 }
 
 
-static void pcxxpoll(void)
+static void pcxxpoll(unsigned long dummy)
 {
 	unsigned long flags;
 	int crd;
@@ -1661,9 +1712,7 @@ static void pcxxpoll(void)
 		memoff(ch);
 	}
 
-	timer_table[DIGI_TIMER].fn = pcxxpoll;
-	timer_table[DIGI_TIMER].expires = jiffies + HZ/25;
-	timer_active |= 1 << DIGI_TIMER;
+	mod_timer(&pcxx_timer, jiffies + HZ/25);
 	restore_flags(flags);
 }
 
@@ -1781,8 +1830,7 @@ static void doevent(int crd)
  */
 static void pcxxdelay(int msec)
 {
-	while(msec-- > 0)
-		__delay(loops_per_sec/1000);
+	mdelay(msec);
 }
 
 
@@ -1849,11 +1897,6 @@ fepcmd(struct channel *ch, int cmd, int word_or_byte, int byte2, int ncmds,
 static unsigned termios2digi_c(struct channel *ch, unsigned cflag)
 {
 	unsigned res = 0;
-#ifdef SPEED_HACK
-	/* CL: HACK to force 115200 at 38400 and 57600 at 19200 Baud */
-	if ((cflag & CBAUD)== B38400) cflag=cflag - B38400 + B115200;
-	if ((cflag & CBAUD)== B19200) cflag=cflag - B19200 + B57600;
-#endif
 	if (cflag & CBAUDEX)
 	{
 		ch->digiext.digi_flags |= DIGI_FAST;
@@ -2077,7 +2120,6 @@ static void receive_data(struct channel *ch)
 static int pcxe_ioctl(struct tty_struct *tty, struct file * file,
 		    unsigned int cmd, unsigned long arg)
 {
-	int error;
 	struct channel *ch = (struct channel *) tty->driver_data;
 	volatile struct board_chan *bc;
 	int retval;
@@ -2116,15 +2158,13 @@ static int pcxe_ioctl(struct tty_struct *tty, struct file * file,
 			return 0;
 
 		case TIOCGSOFTCAR:
-			return put_user(C_CLOCAL(tty) ? 1 : 0,
-			    (unsigned int *) arg);
+			return put_user(C_CLOCAL(tty) ? 1 : 0, (unsigned int *)arg);
 
 		case TIOCSSOFTCAR:
 			{
 			    unsigned int value;
-			    error = get_user( value, (unsigned int *) arg);
-			    if (error)
-				return error;
+			    if (get_user(value, (unsigned int *) arg))
+				    return -EFAULT;
 			    tty->termios->c_cflag = ((tty->termios->c_cflag & ~CLOCAL) | (value ? CLOCAL : 0));
 			}
 			return 0;
@@ -2152,18 +2192,16 @@ static int pcxe_ioctl(struct tty_struct *tty, struct file * file,
 			if(mstat & ch->dcd)
 				mflag |= TIOCM_CD;
 
-			error = put_user(mflag, (unsigned int *) arg);
-			if(error)
-				return error;
+			if (put_user(mflag, (unsigned int *) arg))
+				return -EFAULT;
 			break;
 
 		case TIOCMBIS:
 		case TIOCMBIC:
 		case TIOCMODS:
 		case TIOCMSET:
-			error = get_user(mstat, (unsigned int *) arg);
-			if(error)
-				return error;
+			if (get_user(mstat, (unsigned int *) arg))
+				return -EFAULT;
 
 			mflag = 0;
 			if(mstat & TIOCM_DTR)
@@ -2215,10 +2253,8 @@ static int pcxe_ioctl(struct tty_struct *tty, struct file * file,
 			break;
 
 		case DIGI_GETA:
-			if((error=verify_area(VERIFY_WRITE, (char*)arg, sizeof(digi_t))))
-				return(error);
-
-			copy_to_user((char*)arg, &ch->digiext, sizeof(digi_t));
+			if (copy_to_user((char*)arg, &ch->digiext, sizeof(digi_t)))
+				return -EFAULT;
 			break;
 
 		case DIGI_SETAW:
@@ -2235,10 +2271,8 @@ static int pcxe_ioctl(struct tty_struct *tty, struct file * file,
 			/* Fall Thru */
 
 		case DIGI_SETA:
-			if((error=verify_area(VERIFY_READ, (char*)arg,sizeof(digi_t))))
-				return(error);
-
-			copy_from_user(&ch->digiext, (char*)arg, sizeof(digi_t));
+			if (copy_from_user(&ch->digiext, (char*)arg, sizeof(digi_t)))
+				return -EFAULT;
 #ifdef DEBUG_IOCTL
 			printk("ioctl(DIGI_SETA): flags = %x\n", ch->digiext.digi_flags);
 #endif
@@ -2272,10 +2306,8 @@ static int pcxe_ioctl(struct tty_struct *tty, struct file * file,
 			memoff(ch);
 			restore_flags(flags);
 
-			if((error=verify_area(VERIFY_WRITE, (char*)arg,sizeof(dflow))))
-				return(error);
-
-			copy_to_user((char*)arg, &dflow, sizeof(dflow));
+			if (copy_to_user((char*)arg, &dflow, sizeof(dflow)))
+				return -EFAULT;
 			break;
 
 		case DIGI_SETAFLOW:
@@ -2288,10 +2320,8 @@ static int pcxe_ioctl(struct tty_struct *tty, struct file * file,
 				stopc = ch->stopca;
 			}
 
-			if((error=verify_area(VERIFY_READ, (char*)arg,sizeof(dflow))))
-				return(error);
-
-			copy_from_user(&dflow, (char*)arg, sizeof(dflow));
+			if (copy_from_user(&dflow, (char*)arg, sizeof(dflow)))
+				return -EFAULT;
 
 			if(dflow.startc != startc || dflow.stopc != stopc) {
 				cli();

@@ -5,6 +5,8 @@
  *
  *      including portions (c) 1995-1998 Patrick Caulfield.
  *
+ *      slight improvements (c) 2000 Edward Betts <edward@debian.org>
+ *
  *  This file is based on the VGA console driver (vgacon.c):
  *	
  *	Created 28 Sep 1997 by Geert Uytterhoeven
@@ -19,6 +21,9 @@
  *  This file is subject to the terms and conditions of the GNU General Public
  *  License.  See the file COPYING in the main directory of this archive for
  *  more details.
+ *
+ *  Changelog:
+ *  Paul G. (03/2001) Fix mdacon= boot prompt to use __setup().
  */
 
 #include <linux/types.h>
@@ -31,10 +36,11 @@
 #include <linux/console_struct.h>
 #include <linux/string.h>
 #include <linux/kd.h>
-#include <linux/malloc.h>
+#include <linux/slab.h>
 #include <linux/vt_kern.h>
 #include <linux/vt_buffer.h>
 #include <linux/selection.h>
+#include <linux/spinlock.h>
 #include <linux/ioport.h>
 #include <linux/delay.h>
 #include <linux/init.h>
@@ -42,6 +48,7 @@
 #include <asm/io.h>
 #include <asm/vga.h>
 
+static spinlock_t mda_lock = SPIN_LOCK_UNLOCKED;
 
 /* description of the hardware layout */
 
@@ -73,11 +80,8 @@ static int	mda_last_vc  = 16;
 
 static struct vc_data	*mda_display_fg = NULL;
 
-#ifdef MODULE_PARM
 MODULE_PARM(mda_first_vc, "1-255i");
 MODULE_PARM(mda_last_vc,  "1-255i");
-#endif
-
 
 /* MDA register values
  */
@@ -108,41 +112,42 @@ static void write_mda_b(unsigned int val, unsigned char reg)
 {
 	unsigned long flags;
 
-	save_flags(flags); cli();
+	spin_lock_irqsave(&mda_lock, flags);	
 
 	outb_p(reg, mda_index_port); 
 	outb_p(val, mda_value_port);
 
-	restore_flags(flags);
+	spin_unlock_irqrestore(&mda_lock, flags);
 }
 
 static void write_mda_w(unsigned int val, unsigned char reg)
 {
 	unsigned long flags;
 
-	save_flags(flags); cli();
+	spin_lock_irqsave(&mda_lock, flags);
 
 	outb_p(reg,   mda_index_port); outb_p(val >> 8,   mda_value_port);
 	outb_p(reg+1, mda_index_port); outb_p(val & 0xff, mda_value_port);
 
-	restore_flags(flags);
+	spin_unlock_irqrestore(&mda_lock, flags);
 }
 
+#ifdef TEST_MDA_B
 static int test_mda_b(unsigned char val, unsigned char reg)
 {
 	unsigned long flags;
 
-	save_flags(flags); cli();
+	spin_lock_irqsave(&mda_lock, flags);
 
 	outb_p(reg, mda_index_port); 
 	outb  (val, mda_value_port);
 
 	udelay(20); val = (inb_p(mda_value_port) == val);
 
-	restore_flags(flags);
-
+	spin_unlock_irqrestore(&mda_lock, flags);
 	return val;
 }
+#endif
 
 static inline void mda_set_origin(unsigned int location)
 {
@@ -182,27 +187,30 @@ static inline void mda_set_cursor_size(int from, int to)
 
 
 #ifndef MODULE
-__initfunc(void mdacon_setup(char *str, int *ints))
+static int __init mdacon_setup(char *str)
 {
 	/* command line format: mdacon=<first>,<last> */
 
+	int ints[3];
+
+	str = get_options(str, ARRAY_SIZE(ints), ints);
+
 	if (ints[0] < 2)
-		return;
+		return 0;
 
 	if (ints[1] < 1 || ints[1] > MAX_NR_CONSOLES || 
 	    ints[2] < 1 || ints[2] > MAX_NR_CONSOLES)
-		return;
+		return 0;
 
-	mda_first_vc = ints[1]-1;
-	mda_last_vc  = ints[2]-1;
+	mda_first_vc = ints[1];
+	mda_last_vc  = ints[2];
+	return 1;
 }
+
+__setup("mdacon=", mdacon_setup);
 #endif
 
-#ifdef MODULE
-static int mda_detect(void)
-#else
-__initfunc(static int mda_detect(void))
-#endif
+static int __init mda_detect(void)
 {
 	int count=0;
 	u16 *p, p_save;
@@ -240,13 +248,20 @@ __initfunc(static int mda_detect(void))
 	/* Ok, there is definitely a card registering at the correct
 	 * memory location, so now we do an I/O port test.
 	 */
-	
-	if (! test_mda_b(0x66, 0x0f)) {	    /* cursor low register */
+
+#ifdef TEST_MDA_B
+	/* Edward: These two mess `tests' mess up my cursor on bootup */
+
+	/* cursor low register */
+	if (! test_mda_b(0x66, 0x0f)) {
 		return 0;
 	}
-	if (! test_mda_b(0x99, 0x0f)) {     /* cursor low register */
+
+	/* cursor low register */
+	if (! test_mda_b(0x99, 0x0f)) {
 		return 0;
 	}
+#endif
 
 	/* See if the card is a Hercules, by checking whether the vsync
 	 * bit of the status register is changing.  This test lasts for
@@ -280,11 +295,7 @@ __initfunc(static int mda_detect(void))
 	return 1;
 }
 
-#ifdef MODULE
-static void mda_initialize(void)
-#else
-__initfunc(static void mda_initialize(void))
-#endif
+static void __init mda_initialize(void)
 {
 	write_mda_b(97, 0x00);		/* horizontal total */
 	write_mda_b(80, 0x01);		/* horizontal displayed */
@@ -309,11 +320,7 @@ __initfunc(static void mda_initialize(void))
 	outb_p(0x00, mda_gfx_port);
 }
 
-#ifdef MODULE
-static const char *mdacon_startup(void)
-#else
-__initfunc(static const char *mdacon_startup(void))
-#endif
+static const char __init *mdacon_startup(void)
 {
 	mda_num_columns = 80;
 	mda_num_lines   = 25;
@@ -338,6 +345,9 @@ __initfunc(static const char *mdacon_startup(void))
 	if (mda_type != TYPE_MDA) {
 		mda_initialize();
 	}
+
+	/* cursor looks ugly during boot-up, so turn it off */
+	mda_set_cursor(mda_vram_len - 1);
 
 	printk("mdacon: %s with %ldK of memory detected.\n",
 		mda_type_name, mda_vram_len/1024);
@@ -412,7 +422,8 @@ static u8 mdacon_build_attr(struct vc_data *c, u8 color, u8 intensity,
 static void mdacon_invert_region(struct vc_data *c, u16 *p, int count)
 {
 	for (; count > 0; count--) {
-		scr_writew(scr_readw(p) ^ 0x0800, p++);
+		scr_writew(scr_readw(p) ^ 0x0800, p);
+		p++;
 	}
 }
 
@@ -429,7 +440,7 @@ static void mdacon_putcs(struct vc_data *c, const unsigned short *s,
 	u16 *dest = MDA_ADDR(x, y);
 
 	for (; count > 0; count--) {
-		scr_writew(mda_convert_attr(*s++), dest++);
+		scr_writew(mda_convert_attr(scr_readw(s++)), dest++);
 	}
 }
 
@@ -494,13 +505,21 @@ static int mdacon_set_palette(struct vc_data *c, unsigned char *table)
 
 static int mdacon_blank(struct vc_data *c, int blank)
 {
-	if (blank) {
-		outb_p(0x00, mda_mode_port);	/* disable video */
+	if (mda_type == TYPE_MDA) {
+		if (blank) 
+			scr_memsetw((void *)mda_vram_base, 
+				mda_convert_attr(c->vc_video_erase_char),
+				c->vc_screenbuf_size);
+		/* Tell console.c that it has to restore the screen itself */
+		return 1;
 	} else {
-		outb_p(MDA_MODE_VIDEO_EN | MDA_MODE_BLINK_EN, mda_mode_port);
+		if (blank)
+			outb_p(0x00, mda_mode_port);	/* disable video */
+		else
+			outb_p(MDA_MODE_VIDEO_EN | MDA_MODE_BLINK_EN, 
+				mda_mode_port);
+		return 0;
 	}
-	
-	return 0;
 }
 
 static int mdacon_font_op(struct vc_data *c, struct console_font_op *op)
@@ -567,40 +586,36 @@ static int mdacon_scroll(struct vc_data *c, int t, int b, int dir, int lines)
  *  The console `switch' structure for the MDA based console
  */
 
-struct consw mda_con = {
-	mdacon_startup,		/* con_startup */
-	mdacon_init,		/* con_init */
-	mdacon_deinit,		/* con_deinit */
-	mdacon_clear,		/* con_clear */
-	mdacon_putc,		/* con_putc */
-	mdacon_putcs,		/* con_putcs */
-	mdacon_cursor,		/* con_cursor */
-	mdacon_scroll,		/* con_scroll */
-	mdacon_bmove,		/* con_bmove */
-	mdacon_switch,		/* con_switch */
-	mdacon_blank,		/* con_blank */
-	mdacon_font_op,		/* con_font_op */
-	mdacon_set_palette,	/* con_set_palette */
-	mdacon_scrolldelta,	/* con_scrolldelta */
-	NULL,			/* con_set_origin */
-	NULL,			/* con_save_screen */
-	mdacon_build_attr,	/* con_build_attr */
-	mdacon_invert_region,	/* con_invert_region */
+const struct consw mda_con = {
+	con_startup:		mdacon_startup,
+	con_init:		mdacon_init,
+	con_deinit:		mdacon_deinit,
+	con_clear:		mdacon_clear,
+	con_putc:		mdacon_putc,
+	con_putcs:		mdacon_putcs,
+	con_cursor:		mdacon_cursor,
+	con_scroll:		mdacon_scroll,
+	con_bmove:		mdacon_bmove,
+	con_switch:		mdacon_switch,
+	con_blank:		mdacon_blank,
+	con_font_op:		mdacon_font_op,
+	con_set_palette:	mdacon_set_palette,
+	con_scrolldelta:	mdacon_scrolldelta,
+	con_build_attr:		mdacon_build_attr,
+	con_invert_region:	mdacon_invert_region,
 };
 
-#ifdef MODULE
-void mda_console_init(void)
-#else
-__initfunc(void mda_console_init(void))
-#endif
+void __init mda_console_init(void)
 {
 	if (mda_first_vc > mda_last_vc)
 		return;
 
-	take_over_console(&mda_con, mda_first_vc, mda_last_vc, 0);
+	take_over_console(&mda_con, mda_first_vc-1, mda_last_vc-1, 0);
 }
 
 #ifdef MODULE
+
+MODULE_LICENSE("GPL");
 
 int init_module(void)
 {

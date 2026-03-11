@@ -9,8 +9,6 @@
  *
  * Multi-arch abstraction and asm macros for easier reading:
  * Copyright (C) 1996 David S. Miller (dm@engr.sgi.com)
- *
- * $Id: r6000_fpu.S,v 1.5 1999/05/01 22:40:37 ralf Exp $
  */
 #include <asm/asm.h>
 #include <asm/fpregdef.h>
@@ -21,13 +19,13 @@
 	.set	noreorder
 	.set	mips2
 	/* Save floating point context */
-	LEAF(r6000_save_fp_context)
+	LEAF(_save_fp_context)
 	mfc0	t0,CP0_STATUS
 	sll	t0,t0,2
 	bgez	t0,1f
 	 nop
 
-	cfc1	t1,fcr31	/* sync fpu also */
+	cfc1	t1,fcr31
 	/* Store the 16 double precision registers */
 	sdc1	$f0,(SC_FPREGS+0)(a0)
 	sdc1	$f2,(SC_FPREGS+16)(a0)
@@ -46,10 +44,10 @@
 	sdc1	$f28,(SC_FPREGS+224)(a0)
 	sdc1	$f30,(SC_FPREGS+240)(a0)
 	jr	ra
-	 sw	t1,SC_FPC_CSR(a0)
+	 sw	t0,SC_FPC_CSR(a0)
 1:	jr	ra
 	 nop
-	END(r6000_save_fp_context)
+	END(_save_fp_context)
 
 /* Restore FPU state:
  *  - fp gp registers
@@ -59,7 +57,7 @@
  * frame on the current content of c0_status, not on the content of the
  * stack frame which might have been changed by the user.
  */
-	LEAF(r6000_restore_fp_context)
+	LEAF(_restore_fp_context)
 	mfc0	t0,CP0_STATUS
 	sll	t0,t0,2
 
@@ -86,4 +84,4 @@
 	 ctc1	t0,fcr31
 1:	jr	ra
 	 nop
-	END(r6000_restore_fp_context)
+	END(_restore_fp_context)

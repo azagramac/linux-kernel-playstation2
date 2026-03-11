@@ -1,6 +1,4 @@
 /*
- * original file: cacheops.h
- *
  * Cache operations for the cache instruction.
  *
  * This file is subject to the terms and conditions of the GNU General Public
@@ -8,11 +6,9 @@
  * for more details.
  *
  * (C) Copyright 1996, 1997 by Ralf Baechle
- *
- * modified for R5900(EE core) by SCEI.
  */
-#ifndef	__ASM_MIPS_R5900CACHEOPS_H
-#define	__ASM_MIPS_R5900CACHEOPS_H
+#ifndef	__ASM_MIPS_CACHEOPS_H
+#define	__ASM_MIPS_CACHEOPS_H
 
 /*
  * Cache Operations
@@ -30,4 +26,4 @@
 #define Hit_Writeback_Inv_D	0x18
 #define Hit_Writeback_D		0x1c
 
-#endif	/* __ASM_MIPS_R5900CACHEOPS_H */
+#endif	/* __ASM_MIPS_CACHEOPS_H */

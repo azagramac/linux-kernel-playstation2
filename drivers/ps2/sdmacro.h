@@ -9,26 +9,11 @@
  *
  * derived from common/include/sdmacro.h (release 2.0.3)
  *
- * $Id: sdmacro.h,v 1.3.6.2 2001/09/19 10:08:23 takemura Exp $
+ * $Id: sdmacro.h,v 1.1.2.3 2002/11/21 09:44:21 takemura Exp $
  */
 
 #ifndef PS2SDMACRO_H
 #define PS2SDMACRO_H
-
-/*
- * SPDIF OUT
- */
-#define SD_SPDIF_OUT_PCM	0
-#define SD_SPDIF_OUT_BITSTREAM  1
-#define SD_SPDIF_OUT_OFF	2
-
-#define SD_SPDIF_COPY_NORMAL    0x00
-#define SD_SPDIF_COPY_PROHIBIT  0x80
-
-#define SD_SPDIF_MEDIA_CD       0x000
-#define SD_SPDIF_MEDIA_DVD      0x800
-
-#define SD_BLOCK_MEM_DRY        0  /* no use */
 
 /*
  * MIX
@@ -69,8 +54,5 @@
 #define SD_BLOCK_MEMIN0 (1<<2) 
 #define SD_BLOCK_MEMIN1 (1<<3) 
 #define SD_BLOCK_NORMAL (0<<4) 
-#define SD_BLOCK_M32    (1<<4) 
-#define SD_BLOCK_M32A   (1<<6) 
-#define SD_BLOCK_M32D   (1<<7) 
 
 #endif /* PS2SDMACRO_H */

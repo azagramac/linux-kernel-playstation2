@@ -30,7 +30,7 @@
 
 #include <linux/errno.h>
 #include <linux/mm.h>
-#include <linux/malloc.h>
+#include <linux/slab.h>
 #include <asm/segment.h>
 
 #include <linux/zftape.h>
@@ -48,8 +48,8 @@
  *  global variables 
  */
 int zft_qic_mode   = 1; /* use the vtbl */
-int zft_old_ftape  = 0; /* prevents old ftaped tapes to be overwritten */
-int zft_volume_table_changed = 0; /* for write_header_segments() */
+int zft_old_ftape; /* prevents old ftaped tapes to be overwritten */
+int zft_volume_table_changed; /* for write_header_segments() */
 
 /*
  *  private variables (only exported for inline functions)
@@ -59,9 +59,9 @@ LIST_HEAD(zft_vtbl);
 /*  We could also allocate these dynamically when extracting the volume table
  *  sizeof(zft_volinfo) is about 32 or something close to that
  */
-static zft_volinfo  tape_vtbl = { {NULL, NULL}, 0, };
-static zft_volinfo  eot_vtbl  = { {NULL, NULL}, 0, };
-static zft_volinfo *cur_vtbl = NULL;
+static zft_volinfo  tape_vtbl;
+static zft_volinfo  eot_vtbl;
+static zft_volinfo *cur_vtbl;
 
 inline void zft_new_vtbl_entry(void)
 {
@@ -431,7 +431,7 @@ int zft_extract_volume_headers(__u8 *buffer)
 /* this functions translates the failed_sector_log, misused as
  * EOF-marker list, into a virtual volume table. The table mustn't be
  * written to tape, because this would occupy the first data segment,
- * which should be the volume table, but is actualy the first segment
+ * which should be the volume table, but is actually the first segment
  * that is filled with data (when using standard ftape).  We assume,
  * that we get a non-empty failed_sector_log.
  */

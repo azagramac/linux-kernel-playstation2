@@ -7,7 +7,7 @@
  *  Public License Version 2. See the file "COPYING" in the main
  *  directory of this archive for more details.
  *
- * $Id: mc_debug.h,v 1.6.6.1 2001/09/19 10:08:22 takemura Exp $
+ * $Id: mc_debug.h,v 1.1.2.2 2002/04/18 10:21:07 takemura Exp $
  */
 
 #ifndef PS2MC_DEBUG_H

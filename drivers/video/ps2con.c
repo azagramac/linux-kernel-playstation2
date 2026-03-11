@@ -2,7 +2,7 @@
  *  linux/drivers/video/ps2con.c
  *  PlayStation 2 Graphics Synthesizer console driver
  *
- *	Copyright (C) 2000, 2001  Sony Computer Entertainment Inc.
+ *	Copyright (C) 2000-2002  Sony Computer Entertainment Inc.
  *
  * 
  *  This file is based on the low level frame buffer based console driver
@@ -43,80 +43,47 @@
  *  more details.
  */
 
+#undef PS2CONDEBUG
+
 #include <linux/config.h>
+#include <linux/module.h>
 #include <linux/types.h>
 #include <linux/sched.h>
 #include <linux/fs.h>
 #include <linux/kernel.h>
 #include <linux/tty.h>
 #include <linux/console.h>
-#include <linux/console_struct.h>
 #include <linux/string.h>
 #include <linux/kd.h>
-#include <linux/malloc.h>
+#include <linux/slab.h>
 #include <linux/vt_kern.h>
 #include <linux/selection.h>
-#include <linux/ioport.h>
+#include <linux/smp.h>
 #include <linux/init.h>
-#include <linux/interrupt.h>
 
+#include <asm/io.h>
+#include <asm/system.h>
 #include <asm/uaccess.h>
-
 #define INCLUDE_LINUX_LOGO_DATA
-#include <asm/ps2/linux_logo.h>
+#include <asm/linux_logo.h>
 
 #include <video/font.h>
 
 #include <linux/ps2/dev.h>
 #include <linux/ps2/gs.h>
-#include "ps2dma.h"
-#include "ps2dev.h"
+#include <asm/ps2/gsfunc.h>
+#include <asm/ps2/eedev.h>
+#include "ps2con.h"
+
+#ifdef PS2CONDEBUG
+#  define DPRINTK(fmt, args...) printk(KERN_DEBUG "%s: " fmt, __FUNCTION__ , ## args)
+#else
+#  define DPRINTK(fmt, args...)
+#endif
 
 #define LOGO_H			80
 #define LOGO_W			80
-#define LOGO_LINE		(LOGO_W / 8)
-
-/*
- *  PlayStation 2 display structure
- */
-struct ps2dpy {
-    struct ps2_screeninfo info;
-    int fbw;				/* frame buffer width */
-    int pixel_size;			/* # of bytes per pixel (2/3/4) */
-    unsigned int cmap[16];		/* colormap */
-    unsigned short can_soft_blank;	/* zero if no hardware blanking */
-
-    /* Filled in by the low-level console driver */
-
-    struct vc_data *conp;		/* pointer to console data */
-    unsigned short cursor_x;		/* current cursor position */
-    unsigned short cursor_y;
-    int fgcol;				/* text colors */
-    int bgcol;
-    unsigned char *fontdata;		/* Font associated to this display */
-    unsigned short _fontheight;
-    unsigned short _fontwidth;
-    int grayfont;			/* != 0 if font is 4bpp grayscale */
-    int userfont;			/* != 0 if fontdata kmalloc()ed */
-    unsigned char fgshift, bgshift;
-    unsigned short charmask;		/* 0xff or 0x1ff */
-};
-
-#define is_nointer(p)	((p->info.mode == PS2_GS_NTSC || p->info.mode == PS2_GS_PAL) && !(p->info.res & PS2_GS_INTERLACE))
-
-
-/* from <video/fbcon.h> */
-
-#define fontwidth(p)	((p)->_fontwidth)
-#define fontheight(p)	((p)->_fontheight)
-
-#define attr_fgcol(p,s)		\
-	(((s) >> ((p)->fgshift)) & 0x0f)
-#define attr_bgcol(p,s)		\
-	(((s) >> ((p)->bgshift)) & 0x0f)
-#define attr_bgcol_ec(p,conp)	\
-	((conp) ? (((conp)->vc_video_erase_char >> ((p)->bgshift)) & 0x0f) : 0)
-
+#define LOGO_LINE	(LOGO_W/8)
 
 static unsigned int ps2_cmap[] = {
     0x00000000, 0x80aa0000, 0x8000aa00, 0x80aaaa00,
@@ -125,28 +92,20 @@ static unsigned int ps2_cmap[] = {
     0x805555ff, 0x80ff55ff, 0x8055ffff, 0x80ffffff,
 };
 
-#define bpp32to16(col)	\
-	((((col) & 0xf8) >> (8 - 5)) + (((col) & 0xf800) >> (16 - 10)) + \
-	 (((col) & 0xf80000) >> (24 - 15)) + ((col & 0x80000000) >> 16))
-
-
-
 static struct ps2_screeninfo defaultinfo;
 static struct ps2dpy ps2dpy[MAX_NR_CONSOLES];
 static int currcon = 0;
-#ifdef CONFIG_T10000
-static int defaultmode = PS2_GS_VESA, defaultres = PS2_GS_640x480;
-#else
-static int defaultmode = PS2_GS_NTSC, defaultres = PS2_GS_NOINTERLACE;
-#endif
+
 static int logo_lines;
 static int logo_shown = -1;
 /* Software scrollback */
+#ifdef CONFIG_PS2_CONSOLE_SCROLLBACK
 int ps2con_softback_size = 32768;
 static unsigned long softback_buf, softback_curr;
 static unsigned long softback_in;
 static unsigned long softback_top, softback_end;
 static int softback_lines;
+#endif
 
 #define REFCOUNT(fd)	(((int *)(fd))[-1])
 #define FNTSIZE(fd)	(((int *)(fd))[-2])
@@ -206,36 +165,37 @@ static int ps2con_scrolldelta(struct vc_data *conp, int lines);
 
 static void ps2con_setup(int con, int init, int logo);
 static void ps2con_vbl_handler(int irq, void *dummy, struct pt_regs *fp);
-
-static int ps2con_initinfo(int mode, int res, struct ps2_screeninfo *info);
-static void ps2con_get_screeninfo(struct ps2_screeninfo *info);
-static void ps2con_gsp_init(void);
-
 static void ps2con_revc(struct vc_data *conp, int sy, int sx,
 			int height, int width);
 static void ps2con_clear_margins(struct vc_data *conp, struct ps2dpy *p);
 static int ps2con_show_logo(void);
 
-
 static void cursor_timer_handler(unsigned long dev_addr);
 
 static struct timer_list cursor_timer = {
-    NULL, NULL, 0, 0L, cursor_timer_handler
+    function: cursor_timer_handler
 };
 
 static void cursor_timer_handler(unsigned long dev_addr)
 {
-    ps2con_vbl_handler(0, NULL, NULL);
-    init_timer(&cursor_timer);
-    cursor_timer.expires = jiffies + HZ / 50;
-    cursor_timer.data = 0;
-    add_timer(&cursor_timer);
+      ps2con_vbl_handler(0, NULL, NULL);
+      cursor_timer.expires = jiffies+HZ/50;
+      add_timer(&cursor_timer);
 }
 
 
 /*
  *  Low Level Operations
  */
+
+static void ps2con_get_screeninfo(struct ps2_screeninfo *info)
+{
+    int con = fg_console;
+    struct ps2dpy *p = &ps2dpy[con];
+
+    p->info = *info;
+    ps2con_setup(con, 0, 0);
+}
 
 static const char *ps2con_startup(void)
 {
@@ -246,16 +206,13 @@ static const char *ps2con_startup(void)
 	return display_desc;
     done = 1;
 
-    ps2con_initinfo(defaultmode, defaultres, &defaultinfo);
-    ps2gs_screeninfo(&defaultinfo);
+    ps2con_initinfo(&defaultinfo);
+    ps2gs_screeninfo(&defaultinfo, NULL);
     ps2con_gsp_init();
-
-    ps2dev_screeninfo_hook = ps2con_get_screeninfo;
+    ps2gs_screeninfo_hook = ps2con_get_screeninfo;
 
     cursor_blink_rate = DEFAULT_CURSOR_BLINK_RATE;
-    init_timer(&cursor_timer);
-    cursor_timer.expires = jiffies + HZ / 50;
-    cursor_timer.data = 0;
+    cursor_timer.expires = jiffies+HZ/50;
     add_timer(&cursor_timer);
 
     return display_desc;
@@ -294,9 +251,15 @@ static void ps2con_setup(int con, int init, int logo)
     int charcnt = 256;
     struct fbcon_font_desc *font;
 
+#if 0 /* TODO */
+    if (con != fg_console || graphics_boot)
+	logo = 0;
+#else
     if (con != fg_console)
 	logo = 0;
+#endif
 
+#ifdef CONFIG_PS2_CONSOLE_SCROLLBACK
     if (con == fg_console) {   
 	if (ps2con_softback_size) {
 	    if (!softback_buf) {
@@ -317,6 +280,7 @@ static void ps2con_setup(int con, int init, int logo)
 	    softback_in = softback_top = softback_curr = softback_buf;
 	softback_lines = 0;
     }
+#endif
 
     p->fbw = (p->info.w + 63) / 64;
     switch (p->info.psm) {
@@ -375,7 +339,7 @@ static void ps2con_setup(int con, int init, int logo)
 		scr_memsetw(save, conp->vc_video_erase_char, logo_lines * nr_cols * 2);
 		r = q - step;
 		for (cnt = 0; cnt < logo_lines; cnt++, r += i)
-		    scr_memcpyw_from(save + cnt * nr_cols, r, 2 * i);
+		    scr_memcpyw(save + cnt * nr_cols, r, 2 * i);
 		r = q;
 	    }
 	}
@@ -429,7 +393,7 @@ static void ps2con_setup(int con, int init, int logo)
 	}
 	if (save) {
     	    q = (unsigned short *)(conp->vc_origin + conp->vc_size_row * old_rows);
-	    scr_memcpyw_from(q, save, logo_lines * nr_cols * 2);
+	    scr_memcpyw(q, save, logo_lines * nr_cols * 2);
 	    conp->vc_y += logo_lines;
     	    conp->vc_pos += logo_lines * conp->vc_size_row;
     	    kfree(save);
@@ -441,6 +405,7 @@ static void ps2con_setup(int con, int init, int logo)
 	conp->vc_top = logo_lines;
     }
 
+#ifdef CONFIG_PS2_CONSOLE_SCROLLBACK
     if (con == fg_console && softback_buf) {
     	int l = ps2con_softback_size / conp->vc_size_row;
     	if (l > 5)
@@ -451,44 +416,15 @@ static void ps2con_setup(int con, int init, int logo)
     	    softback_top = 0;
     	}
     }
+#endif
 }
 
 
-static void ps2con_get_screeninfo(struct ps2_screeninfo *info)
-{
-    int con = fg_console;
-    struct ps2dpy *p = &ps2dpy[con];
+/* ====================================================================== */
 
-    p->info = *info;
-    ps2con_setup(con, 0, 0);
-}
-
-
-static struct kdma_buffer kdb, kkdb;
-
-#define BUF_SIZE	(4096 * 8)
-static unsigned char buf1[BUF_SIZE] __attribute__((aligned(16)));
-static unsigned char buf2[BUF_SIZE] __attribute__((aligned(16)));
-
-static void ps2con_gsp_init(void)
-{
-    ps2kdma_init(&kdb, DMA_GIF, buf1, BUF_SIZE);
-    ps2kdma_init(&kkdb, DMA_GIF, buf2, BUF_SIZE);
-}
-
-static inline u64 *ps2con_gsp_alloc(int request, int *avail)
-{
-    return ps2kdma_alloc(in_interrupt() ? &kkdb : &kdb, request, BUF_SIZE, avail);
-}
-
-static inline void ps2con_gsp_send(int len)
-{
-    ps2kdma_send(in_interrupt() ? &kkdb : &kdb, len);
-}    
-
-
-/***************************************************************************/
-
+/*
+ *  ps2con_XXX routines - interface used by the world
+ */
 
 static void ps2con_clear(struct vc_data *conp, int sy, int sx, int height,
 			 int width)
@@ -858,6 +794,7 @@ static void ps2con_cursor(struct vc_data *conp, int mode)
     struct ps2dpy *p = &ps2dpy[unit];
     int y = conp->vc_y;
 
+#ifdef CONFIG_PS2_CONSOLE_SCROLLBACK
     if (mode & CM_SOFTBACK) {
     	mode &= ~CM_SOFTBACK;
     	if (softback_lines) {
@@ -868,6 +805,7 @@ static void ps2con_cursor(struct vc_data *conp, int mode)
 	}
     } else if (softback_lines)
 	ps2con_set_origin(conp);
+#endif
 
     /* Avoid flickering if there's no real change. */
     if (p->cursor_x == conp->vc_x && p->cursor_y == y &&
@@ -912,6 +850,7 @@ static void ps2con_vbl_handler(int irq, void *dummy, struct pt_regs *fp)
 }
 
 
+#ifdef CONFIG_PS2_CONSOLE_SCROLLBACK
 static void ps2con_redraw_softback(struct vc_data *conp, struct ps2dpy *p, long delta)
 {
     unsigned short *d, *s;
@@ -1022,6 +961,7 @@ static inline void ps2con_softback_note(struct vc_data *conp, int t, int count)
     }
     softback_curr = softback_in;
 }
+#endif
 
 static int ps2con_scroll(struct vc_data *conp, int t, int b, int dir,
 			 int count)
@@ -1041,8 +981,10 @@ static int ps2con_scroll(struct vc_data *conp, int t, int b, int dir,
     case SM_UP:
 	if (count > conp->vc_rows)
 	    count = conp->vc_rows;
+#ifdef CONFIG_PS2_CONSOLE_SCROLLBACK
 	if (softback_top)
 	    ps2con_softback_note(conp, t, count);
+#endif
 	ps2con_bmove(conp, t + count, 0, t, 0, b - t - count, conp->vc_cols);
 	ps2con_clear(conp, b - count, 0, count, conp->vc_cols);
 	break;
@@ -1120,6 +1062,7 @@ static int ps2con_switch(struct vc_data *conp)
     struct ps2dpy *p = &ps2dpy[unit];
     struct ps2dpy *oldp = &ps2dpy[oldcon];
 
+#ifdef CONFIG_PS2_CONSOLE_SCROLLBACK
     if (softback_top) {
     	int l = ps2con_softback_size / conp->vc_size_row;
 	if (softback_lines)
@@ -1135,6 +1078,7 @@ static int ps2con_switch(struct vc_data *conp)
 	    softback_top = 0;
 	}
     }
+#endif
     if (logo_shown >= 0) {
     	struct vc_data *conp2 = vc_cons[logo_shown].d;
 
@@ -1145,10 +1089,11 @@ static int ps2con_switch(struct vc_data *conp)
 
     currcon = unit;
 
-    if (vt_cons[unit]->vc_mode != KD_TEXT ||
-	vt_cons[oldcon]->vc_mode != KD_TEXT ||
-	memcmp(&p->info, &oldp->info, sizeof(struct ps2_screeninfo)) != 0)
-	ps2gs_screeninfo(&p->info);
+    if ((unit != oldcon) &&
+	!(vt_cons[unit]->vc_mode == KD_TEXT &&
+	  vt_cons[oldcon]->vc_mode == KD_TEXT &&
+	  memcmp(&p->info, &oldp->info, sizeof(struct ps2_screeninfo)) == 0))
+	ps2gs_screeninfo(&p->info, NULL);
 
     if (vt_cons[unit]->vc_mode == KD_TEXT)
 	ps2con_clear_margins(conp, p);
@@ -1271,8 +1216,10 @@ static int ps2con_do_set_font(int unit, struct console_font_op *op, u8 *data, in
     int cnt;
     char *old_data = NULL;
 
+#ifdef CONFIG_PS2_CONSOLE_SCROLLBACK
     if (CON_IS_VISIBLE(p->conp) && softback_lines)
 	ps2con_set_origin(p->conp);
+#endif
 	
     resize = (w != fontwidth(p)) || (h != fontheight(p));
     if (p->userfont)
@@ -1345,6 +1292,7 @@ static int ps2con_do_set_font(int unit, struct console_font_op *op, u8 *data, in
     if (resize) {
     	struct vc_data *conp = p->conp;
 	vc_resize_con(p->info.h / h, p->info.w / w, unit);
+#ifdef CONFIG_PS2_CONSOLE_SCROLLBACK
         if (CON_IS_VISIBLE(conp) && softback_buf) {
 	    int l = ps2con_softback_size / conp->vc_size_row;
 	    if (l > 5)
@@ -1355,6 +1303,7 @@ static int ps2con_do_set_font(int unit, struct console_font_op *op, u8 *data, in
 		softback_top = 0;
     	    }
     	}
+#endif
     } else if (CON_IS_VISIBLE(p->conp) && vt_cons[unit]->vc_mode == KD_TEXT) {
 	ps2con_clear_margins(p->conp, p);
 	update_screen(unit);
@@ -1389,9 +1338,6 @@ static inline int ps2con_set_font(int unit, struct console_font_op *op)
     int h = op->height;
     int size = h;
     int i, k;
-#ifndef CONFIG_FBCON_FONTWIDTH8_ONLY
-    int j;
-#endif
     u8 *new_data, *data = op->data, *p;
 
 #ifdef CONFIG_FBCON_FONTWIDTH8_ONLY
@@ -1433,6 +1379,7 @@ static inline int ps2con_set_font(int unit, struct console_font_op *op)
 	}
     } else if (w <= 24) {
 	for (i = 0; i < op->charcount; i++) {
+	    int j;
 	    for (j = 0; j < h; j++) {
 	        memcpy(p, data, 3);
 		p[3] = 0;
@@ -1536,21 +1483,20 @@ static int ps2con_set_palette(struct vc_data *conp, unsigned char *table)
 static void ps2con_invert_region(struct vc_data *conp, u16 *p, int cnt)
 {
     while (cnt--) {
+	u16 a = scr_readw(p);
 	if (!conp->vc_can_do_color)
-	    *p++ ^= 0x0800;
-	else if (conp->vc_hi_font_mask == 0x100) {
-	    u16 a = *p;
+	    a ^= 0x0800;
+	else if (conp->vc_hi_font_mask == 0x100)
 	    a = ((a) & 0x11ff) | (((a) & 0xe000) >> 4) | (((a) & 0x0e00) << 4);
-	    *p++ = a;
-	} else {
-	    u16 a = *p;
+	else
 	    a = ((a) & 0x88ff) | (((a) & 0x7000) >> 4) | (((a) & 0x0700) << 4);
-	    *p++ = a;
-	}
+	scr_writew(a, p++);
+#ifdef CONFIG_PS2_CONSOLE_SCROLLBACK
 	if (p == (u16 *)softback_end)
 	    p = (u16 *)softback_buf;
 	if (p == (u16 *)softback_in)
 	    p = (u16 *)conp->vc_origin;
+#endif
     }
 }
 
@@ -1561,6 +1507,7 @@ static int ps2con_scrolldelta(struct vc_data *conp, int lines)
     
     unit = fg_console;
     p = &ps2dpy[unit];
+#ifdef CONFIG_PS2_CONSOLE_SCROLLBACK
     if (softback_top) {
     	if (conp->vc_num != unit)
     	    return 0;
@@ -1594,17 +1541,19 @@ static int ps2con_scrolldelta(struct vc_data *conp, int lines)
     	ps2con_cursor(conp, CM_DRAW|CM_SOFTBACK);
     	return 0;
     }
+#endif
 
     return -ENOSYS;
 }
 
 static int ps2con_set_origin(struct vc_data *conp)
 {
+#ifdef CONFIG_PS2_CONSOLE_SCROLLBACK
     if (softback_lines && !console_blanked)
         ps2con_scrolldelta(conp, softback_lines);
+#endif
     return 0;
 }
-
 
 static void ps2con_revc(struct vc_data *conp, int sy, int sx,
 			 int height, int width)
@@ -1659,14 +1608,14 @@ static void ps2con_clear_margins(struct vc_data *conp, struct ps2dpy *p)
     ps2con_gsp_send(ALIGN16(8 * 8));
 }
 
-
-__initfunc(static int ps2con_show_logo(void))
+static int __init ps2con_show_logo( void )
 {
     struct ps2dpy *p = &ps2dpy[fg_console]; /* draw to vt in foreground */
     u64 *gsp, *gsp_h;
     u32 *ptr, val;
     unsigned char *src;
-    int x1, y1, x;
+    int i, x, y;
+    int lines_left, lines, size;
     int logo_h = LOGO_H;
 
     if (is_nointer(p))
@@ -1675,128 +1624,72 @@ __initfunc(static int ps2con_show_logo(void))
     for (x = 0; x < smp_num_cpus * (LOGO_W + 8) &&
 	     x < p->info.w - (LOGO_W + 8); x += (LOGO_W + 8)) {
 
-	gsp_h = gsp = ps2con_gsp_alloc(ALIGN16(12 * 8 + LOGO_W * logo_h * p->pixel_size), NULL);
-	if (gsp == NULL)
-	    return 0;
-	*gsp++ = PS2_GIFTAG_SET_TOPHALF(4, 0, 0, 0, PS2_GIFTAG_FLG_PACKED, 1);
-	*gsp++ = 0x0e;		/* A+D */
-	*gsp++ = (u64)0 | ((u64)p->info.fbp << 32) |
-	    ((u64)p->fbw << 48) | ((u64)p->info.psm << 56);
-	*gsp++ = PS2_GS_BITBLTBUF;
-	*gsp++ = PACK64(0, PACK32(x, 0));
-	*gsp++ = PS2_GS_TRXPOS;
-	*gsp++ = PACK64(LOGO_W, logo_h);
-	*gsp++ = PS2_GS_TRXREG;
-	*gsp++ = 0;		/* host to local */
-	*gsp++ = PS2_GS_TRXDIR;
-
-	*gsp++ = PS2_GIFTAG_SET_TOPHALF(ALIGN16(LOGO_W * logo_h * p->pixel_size) / 16,
-				 1, 0, 0, PS2_GIFTAG_FLG_IMAGE, 0);
-	*gsp++ = 0;
-	ptr = (u32 *)gsp;
-
+	lines_left = logo_h;
 	src = linux_logo;
-	for( y1 = 0; y1 < logo_h; y1++ ) {
-	    for( x1 = 0; x1 < LOGO_W; x1++, src++ ) {
-		switch (p->pixel_size) {
-		case 4:		/* RGBA32 */
-		    val = (linux_logo_red[*src - 32] << 0) |
-			(linux_logo_green[*src - 32] << 8) |
-			(linux_logo_blue[*src - 32] << 16);
-		    *ptr++ = val;
-		    break;
-		case 2:		/* RGBA16 */
-		    val = ((linux_logo_red[*src - 32] & 0xf8) >> 3) |
-			((linux_logo_green[*src - 32] & 0xf8) << (5 - 3)) |
-			((linux_logo_blue[*src - 32] & 0xf8) << (10 - 3));
-		    *((u16 *)ptr)++ = val;
-		    break;
-		case 3:		/* RGB24 */
-		    val = (linux_logo_red[*src - 32] << 0) |
-			(linux_logo_green[*src - 32] << 8) |
-			(linux_logo_blue[*src - 32] << 16);
-		    *((u8 *)ptr)++ = ((unsigned char *)&val)[0];
-		    *((u8 *)ptr)++ = ((unsigned char *)&val)[1];
-		    *((u8 *)ptr)++ = ((unsigned char *)&val)[2];
-		    break;
-		}
-	    }
-	    if (is_nointer(p))
-		src += LOGO_W;
-	}
+	y = 0;
 
-	ps2con_gsp_send(ALIGN16((unsigned char *)ptr - (unsigned char *)gsp_h));
+	while (lines_left > 0) {
+	    gsp_h = gsp = ps2con_gsp_alloc(ALIGN16(12 * 8 + LOGO_W * p->pixel_size), &size);
+	    if (gsp == NULL)
+		return 0;
+	    lines = (size - ALIGN16(12 * 8)) / (LOGO_W * p->pixel_size);
+	    lines = lines > lines_left ? lines_left : lines;
+
+	    *gsp++ = PS2_GIFTAG_SET_TOPHALF(4, 0, 0, 0, PS2_GIFTAG_FLG_PACKED, 1);
+	    *gsp++ = 0x0e;		/* A+D */
+	    *gsp++ = (u64)0 | ((u64)p->info.fbp << 32) |
+		((u64)p->fbw << 48) | ((u64)p->info.psm << 56);
+	    *gsp++ = PS2_GS_BITBLTBUF;
+	    *gsp++ = PACK64(0, PACK32(x, y));
+	    *gsp++ = PS2_GS_TRXPOS;
+	    *gsp++ = PACK64(LOGO_W, lines);
+	    *gsp++ = PS2_GS_TRXREG;
+	    *gsp++ = 0;			/* host to local */
+	    *gsp++ = PS2_GS_TRXDIR;
+
+	    *gsp++ = PS2_GIFTAG_SET_TOPHALF(ALIGN16(LOGO_W * lines * p->pixel_size) / 16,
+				     1, 0, 0, PS2_GIFTAG_FLG_IMAGE, 0);
+	    *gsp++ = 0;
+	    ptr = (u32 *)gsp;
+
+	    while (lines-- > 0) {
+		lines_left--;
+		y++;
+
+		for(i = 0; i < LOGO_W; i++, src++) {
+		    switch (p->pixel_size) {
+		    case 4:		/* RGBA32 */
+			val = (linux_logo_red[*src - 32] << 0) |
+			    (linux_logo_green[*src - 32] << 8) |
+			    (linux_logo_blue[*src - 32] << 16);
+			*ptr++ = val;
+			break;
+		    case 2:		/* RGBA16 */
+			val = ((linux_logo_red[*src - 32] & 0xf8) >> 3) |
+			    ((linux_logo_green[*src - 32] & 0xf8) << (5 - 3)) |
+			    ((linux_logo_blue[*src - 32] & 0xf8) << (10 - 3));
+			*((u16 *)ptr)++ = val;
+			break;
+		    case 3:		/* RGB24 */
+			val = (linux_logo_red[*src - 32] << 0) |
+			    (linux_logo_green[*src - 32] << 8) |
+			    (linux_logo_blue[*src - 32] << 16);
+			*((u8 *)ptr)++ = ((unsigned char *)&val)[0];
+			*((u8 *)ptr)++ = ((unsigned char *)&val)[1];
+			*((u8 *)ptr)++ = ((unsigned char *)&val)[2];
+			break;
+		    }
+		}
+		if (is_nointer(p))
+		    src += LOGO_W;
+	    }
+
+	    ps2con_gsp_send(ALIGN16((unsigned char *)ptr - (unsigned char *)gsp_h));
+	}
    }
     
     return (logo_h + fontheight(p) - 1) / fontheight(p);
 }
-
-
-__initfunc(void ps2crtmode_setup(char *options, int *ints))
-{
-    int maxres;
-
-    if (!options || !*options)
-	return;
-
-    if (strncmp(options, "vesa", 4) == 0) {
-	options += 4;
-	defaultmode = PS2_GS_VESA;
-	maxres = 4;
-    } else if (strncmp(options, "dtv", 3) == 0) {
-	options += 3;
-	defaultmode = PS2_GS_DTV;
-	maxres = 3;
-    } else if (strncmp(options, "ntsc", 4) == 0) {
-	options += 4;
-	defaultmode = PS2_GS_NTSC;
-	maxres = 2;
-    } else if (strncmp(options, "pal", 3) == 0) {
-	options += 3;
-	defaultmode = PS2_GS_PAL;
-	maxres = 2;
-    } else
-	return;
-
-    defaultres = 0;
-    if (*options >= '0' && *options <= '9') {
-	defaultres = *options - '0';
-	options++;
-	if (defaultres >= maxres)
-	    defaultres = 0;
-    }
-
-    if (defaultmode == PS2_GS_VESA && *(options++) == ',') {
-	if (strncmp(options, "60", 2) == 0)
-	    defaultres |= PS2_GS_60Hz;
-	else if (strncmp(options, "75", 2) == 0)
-	    defaultres |= PS2_GS_75Hz;
-    }
-}
-
-static struct {
-    int w, h;
-} reslist[4][4] = {
-    { { 640, 480 }, { 800, 600 }, { 1024, 768 }, { 1280, 1024 }, }, 
-    { { 720, 480 }, { 1920, 1080 }, { 1280, 720 }, { -1, -1 }, }, 
-    { { 640, 224 }, { 640, 448 }, { -1, -1 }, { -1, -1 }, },
-    { { 640, 240 }, { 640, 480 }, { -1, -1 }, { -1, -1 }, },
-};
-
-static int ps2con_initinfo(int mode, int res, struct ps2_screeninfo *info)
-{
-    info->fbp = 0;
-    info->psm = PS2_GS_PSMCT32;
-    info->mode = mode;
-    info->res = res;
-    info->w = reslist[mode][res & 0xff].w;
-    info->h = reslist[mode][res & 0xff].h;
-
-    if (info->w * info->h > 1024 * 1024)
-	info->psm = PS2_GS_PSMCT16;
-    return 0;
-}
-
 
 /*
  *  The console `switch' structure for the PS2 Graphics Synthesizer console
@@ -1822,3 +1715,37 @@ const struct consw ps2_con = {
     con_build_attr:	NULL,
     con_invert_region:	ps2con_invert_region,
 };
+
+static int graphics_boot = 0;
+
+static int graphics_setup(char *options)
+{
+    graphics_boot = 1;
+    return 0;
+}
+
+__setup("graphics", graphics_setup);
+
+int __init ps2_console_init(void)
+{
+    if (!graphics_boot) {
+	take_over_console(&ps2_con, 0, MAX_NR_CONSOLES - 1, 1);
+    } else {
+	/* get current crtmode */
+	struct ps2_crtmode crtmode;
+
+	ps2con_initinfo(&defaultinfo);
+	if (defaultinfo.mode == PS2_GS_NTSC ||
+	    defaultinfo.mode == PS2_GS_PAL) {
+	    crtmode.mode = defaultinfo.mode;
+	    crtmode.res = -1;			/* set current mode */
+	    ps2gs_crtmode(&crtmode, NULL);
+	}
+    }
+
+    return 0;
+}
+
+#ifdef MODULE
+module_init(ps2_console_init)
+#endif

@@ -7,7 +7,7 @@
  * Public License Version 2. See the file "COPYING" in the main
  * directory of this archive for more details.
  *
- * $Id: sifdefs.h,v 1.6 2001/04/03 06:59:04 takemura Exp $
+ * $Id: sifdefs.h,v 1.1.2.3 2002/04/09 08:11:52 takemura Exp $
  */
 
 #ifndef __ASM_PS2_SIFDEFS_H
@@ -29,7 +29,18 @@ typedef struct {
 
 extern unsigned int ps2sif_setdma(ps2sif_dmadata_t *sdd, int len);
 extern int ps2sif_dmastat(unsigned int id);
+extern unsigned int __ps2sif_setdma_wait(ps2sif_dmadata_t *, int, long);
+extern int __ps2sif_dmastat_wait(unsigned int, long);
 extern void ps2sif_writebackdcache(void *, int);
+
+#define ps2sif_setdma_wait(sdd, len)			\
+	__ps2sif_setdma_wait((sdd), (len), TASK_UNINTERRUPTIBLE)
+#define ps2sif_setdma_wait_interruptible(sdd, len)	\
+	__ps2sif_setdma_wait((sdd), (len), TASK_INTERRUPTIBLE)
+#define ps2sif_dmastat_wait(id)			\
+	((void)__ps2sif_dmastat_wait((id), TASK_UNINTERRUPTIBLE))
+#define ps2sif_dmastat_wait_interruptible(id)		\
+	__ps2sif_dmastat_wait((id), TASK_INTERRUPTIBLE)
 
 /*
  * SIF RPC defines
@@ -103,7 +114,6 @@ typedef struct _sif_queue_data {
 /* calling error */
 #define SIF_RPCE_GETP	1	/* fail to get packet data */
 #define SIF_RPCE_SENDP	2	/* fail to send dma packet */
-#define E_SIF_PKT_ALLOC 0xd610	/* Can't allocate SIF packet. */
 
 /* functions */
 
@@ -124,7 +134,6 @@ ps2sif_queuedata_t *ps2sif_removerpcqueue(ps2sif_queuedata_t *);
  * IOP heap defines
  */
 
-int ps2sif_initiopheap(void);
 void *ps2sif_allociopheap(int);
 int ps2sif_freeiopheap(void *);
 unsigned long ps2sif_virttobus(volatile void *);

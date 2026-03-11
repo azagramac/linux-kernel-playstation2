@@ -1,3 +1,5 @@
+/* $USAGI: route.c,v 1.31 2001/12/22 18:37:43 yoshfuji Exp $ */
+
 /*
  *	Linux INET6 implementation
  *	FIB front-end.
@@ -5,12 +7,23 @@
  *	Authors:
  *	Pedro Roque		<roque@di.fc.ul.pt>	
  *
- *	$Id: route.c,v 1.34 1998/10/03 09:38:43 davem Exp $
+ *	$Id: route.c,v 1.56 2001/10/31 21:55:55 davem Exp $
  *
  *	This program is free software; you can redistribute it and/or
  *      modify it under the terms of the GNU General Public License
  *      as published by the Free Software Foundation; either version
  *      2 of the License, or (at your option) any later version.
+ */
+
+/*	Changes:
+ *
+ *	yoshfuji@USAGI
+ *		reworked default router selection.
+ *		- respect outgoing interface
+ *		- select from (probably) reachable routers (i.e.
+ *		routers in REACHABLE, STALE, DELAY or PROBE states).
+ *		- always select the same router if it is (probably)
+ *		reachable.  otherwise, round-robin the list.
  */
 
 #include <linux/config.h>
@@ -22,6 +35,7 @@
 #include <linux/route.h>
 #include <linux/netdevice.h>
 #include <linux/in6.h>
+#include <linux/inet.h>
 #include <linux/init.h>
 #include <linux/netlink.h>
 #include <linux/if_arp.h>
@@ -37,7 +51,6 @@
 #include <net/ndisc.h>
 #include <net/addrconf.h>
 #include <net/tcp.h>
-#include <linux/netlink.h>
 #include <linux/rtnetlink.h>
 
 #include <asm/uaccess.h>
@@ -49,20 +62,33 @@
 #undef CONFIG_RT6_POLICY
 
 /* Set to 3 to get tracing. */
-#define RT6_DEBUG 2
+#ifdef CONFIG_IPV6_RT6_DEBUG
+#define RT6_DEBUG 3
+#else
+#define RT6_DEBUG 1
+#endif
+
+#define RDBG(x)		printk x
+#define NORDBG(x)	do { ; } while(0)
+
+#define RT6_TRACE(x...)		RDBG((x))
 
 #if RT6_DEBUG >= 3
-#define RDBG(x) printk x
-#define RT6_TRACE(x...) printk(KERN_DEBUG x)
+#define RT6_TRACE3(x...)	RDBG((x))
 #else
-#define RDBG(x)
-#define RT6_TRACE(x...) do { ; } while (0)
+#define RT6_TRACE3(x...)	NORDBG((x))
+#endif
+
+#if RT6_DEBUG >= 2
+#define RT6_TRACE2(x...)	RDBG((x))
+#else
+#define RT6_TRACE2(x...)	NORDBG((x))
 #endif
 
 #if RT6_DEBUG >= 1
-#define BUG_TRAP(x) ({ if (!(x)) { printk("Assertion (" #x ") failed at " __FILE__ "(%d):" __FUNCTION__ "\n", __LINE__); } })
+#define RT6_TRACE1(x...)	RDBG((x))
 #else
-#define BUG_TRAP(x) do { ; } while (0)
+#define RT6_TRACE1(x...)	NORDBG((x))
 #endif
 
 
@@ -71,6 +97,8 @@ int ip6_rt_gc_min_interval = 5*HZ;
 int ip6_rt_gc_timeout = 60*HZ;
 int ip6_rt_gc_interval = 30*HZ;
 int ip6_rt_gc_elasticity = 9;
+int ip6_rt_mtu_expires = 10*60*HZ;
+int ip6_rt_min_advmss = IPV6_MIN_MTU - 20 - 40;
 
 static struct rt6_info * ip6_rt_copy(struct rt6_info *ort);
 static struct dst_entry	*ip6_dst_check(struct dst_entry *dst, u32 cookie);
@@ -93,11 +121,12 @@ struct dst_ops ip6_dst_ops = {
 	NULL,
 	ip6_negative_advice,
 	ip6_link_failure,
+	sizeof(struct rt6_info),
 };
 
 struct rt6_info ip6_null_entry = {
-	{{NULL, ATOMIC_INIT(1), ATOMIC_INIT(1), &loopback_dev,
-	  -1, 0, 0, 0, 0, 0, 0, 0,
+	{{NULL, ATOMIC_INIT(1), 1, &loopback_dev,
+	  -1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
 	  -ENETUNREACH, NULL, NULL,
 	  ip6_pkt_discard, ip6_pkt_discard,
 #ifdef CONFIG_NET_CLS_ROUTE
@@ -105,7 +134,7 @@ struct rt6_info ip6_null_entry = {
 #endif
 	  &ip6_dst_ops}},
 	NULL, {{{0}}}, RTF_REJECT|RTF_NONEXTHOP, ~0U,
-	255, 0, ATOMIC_INIT(1), {NULL}, {{{{0}}}, 0}, {{{{0}}}, 0}
+	255, ATOMIC_INIT(1), {NULL}, {{{{0}}}, 0}, {{{{0}}}, 0}
 };
 
 struct fib6_node ip6_routing_table = {
@@ -132,8 +161,13 @@ static struct rt6_info	*rt6_flow_lookup(struct rt6_info *rt,
 #define ip6_rt_policy (0)
 #endif
 
+/* Protects all the ip6 fib */
+
+rwlock_t rt6_lock = RW_LOCK_UNLOCKED;
+
+
 /*
- *	Route lookup
+ *	Route lookup. Any rt6_lock is implied.
  */
 
 static __inline__ struct rt6_info *rt6_device_match(struct rt6_info *rt,
@@ -145,7 +179,7 @@ static __inline__ struct rt6_info *rt6_device_match(struct rt6_info *rt,
 
 	if (oif) {
 		for (sprt = rt; sprt; sprt = sprt->u.next) {
-			struct device *dev = sprt->rt6i_dev;
+			struct net_device *dev = sprt->rt6i_dev;
 			if (dev->ifindex == oif)
 				return sprt;
 			if (dev->flags&IFF_LOOPBACK)
@@ -162,114 +196,173 @@ static __inline__ struct rt6_info *rt6_device_match(struct rt6_info *rt,
 }
 
 /*
- *	pointer to the last default router chosen
+ *	pointer to the last default router chosen. BH is disabled locally.
  */
 static struct rt6_info *rt6_dflt_pointer = NULL;
+static spinlock_t rt6_dflt_lock = SPIN_LOCK_UNLOCKED;
 
+/* Default Router Selection (RFC 2461 6.3.6) */
 static struct rt6_info *rt6_best_dflt(struct rt6_info *rt, int oif)
 {
 	struct rt6_info *match = NULL;
 	struct rt6_info *sprt;
 	int mpri = 0;
+	static const int okpri = 12;	/* device match, prob. reachable */
 
 	for (sprt = rt; sprt; sprt = sprt->u.next) {
 		struct neighbour *neigh;
+		int m = oif ? 0 : 8;
 
-		RDBG(("sprt(%p): ", sprt));
-		if ((neigh = sprt->rt6i_nexthop)) {
-			int m = -1;
+		if (oif && sprt->rt6i_dev &&
+		    sprt->rt6i_dev->ifindex == oif)
+			m += 8;
 
-			RDBG(("nxthop(%p,%d) ", neigh, neigh->nud_state));
+		if (sprt == rt6_dflt_pointer)
+			m += 4;
+
+		if ((neigh = sprt->rt6i_nexthop) != NULL) {
+			read_lock_bh(&neigh->lock);
 			switch (neigh->nud_state) {
 			case NUD_REACHABLE:
-				RDBG(("NUD_REACHABLE "));
-				if (sprt != rt6_dflt_pointer) {
-					rt = sprt;
-					RDBG(("sprt!=dflt_ptr -> %p\n",
-					      sprt));
-					goto out;
-				}
-				RDBG(("m=2, "));
-				m = 2;
-				break;
-
-			case NUD_DELAY:
-				RDBG(("NUD_DELAY, m=1, "));
-				m = 1;
+				m += 3;
 				break;
 
 			case NUD_STALE:
-				RDBG(("NUD_STALE, m=1, "));
-				m = 1;
-				break;
-			};
-
-			if (oif && sprt->rt6i_dev->ifindex == oif) {
+			case NUD_DELAY:
+			case NUD_PROBE:
 				m += 2;
-			}
+				break;
 
-			if (m >= mpri) {
-				RDBG(("m>=mpri setmatch, "));
-				mpri = m;
-				match = sprt;
+			case NUD_NOARP:
+			case NUD_PERMANENT:
+				m += 1;
+				break;
+
+			case NUD_INCOMPLETE:
+			default:
+				read_unlock_bh(&neigh->lock);
+				continue;
+			}
+			read_unlock_bh(&neigh->lock);
+		} else {
+			continue;
+		}
+
+		if (m > mpri) {
+			match = sprt;
+			mpri = m;
+			if (m >= okpri) {
+				/* we choose the lastest default router if it
+				   is in (probably) reachable state. If route
+				   changed, we should do pmtu 
+				   discovery.  -- yoshfuji */
+				break;
+			}
+		}
+	}
+
+	spin_lock(&rt6_dflt_lock);
+	if (!match) {
+		/*
+		 *	No default routers are known to be reachable.
+		 *	SHOULD round robin
+		 */
+		if (rt6_dflt_pointer) {
+			for (sprt = rt6_dflt_pointer->u.next;
+			     sprt; sprt = sprt->u.next) {
+				if (sprt->u.dst.obsolete <= 0 &&
+				    sprt->u.dst.error == 0) {
+					match = sprt;
+					break;
+				}
+			}
+			for (sprt = rt;
+			     !match && sprt && sprt != rt6_dflt_pointer; 
+			     sprt = sprt->u.next) {
+				if (sprt->u.dst.obsolete <= 0 &&
+				    sprt->u.dst.error == 0) {
+					match = sprt;
+					break;
+				}
 			}
 		}
 	}
 
 	if (match) {
-		RDBG(("match, set rt, "));
-		rt = match;
-	} else {
-		/*
-		 *	No default routers are known to be reachable.
-		 *	SHOULD round robin
-		 */
-		RDBG(("!match, trying rt6_dflt_pointer, "));
-		if (rt6_dflt_pointer) {
-			struct rt6_info *next;
+		if (rt6_dflt_pointer != match)
+			RT6_TRACE1(KERN_INFO 
+					"changed default router: %p->%p\n",
+					rt6_dflt_pointer, match);
+		rt6_dflt_pointer = match;
+	}
+	spin_unlock(&rt6_dflt_lock);
 
-			if ((next = rt6_dflt_pointer->u.next) &&
-			    next->u.dst.error == 0)
-				rt = next;
+	if (!match) {
+		/*
+		 * Last Resort: if no default routers found, 
+		 * use addrconf default route.
+		 * We don't record this route.
+		 */
+		for (sprt = ip6_routing_table.leaf;
+		     sprt; sprt = sprt->u.next) {
+			if ((sprt->rt6i_flags & RTF_DEFAULT) &&
+			    (!oif ||
+			     (sprt->rt6i_dev &&
+			      sprt->rt6i_dev->ifindex == oif))) {
+				match = sprt;
+				break;
+			}
+		}
+		if (!match) {
+			/* no default route.  give up. */
+			match = &ip6_null_entry;
 		}
 	}
 
-out:
-	rt6_dflt_pointer = rt;
-	RDBG(("returning %p, dflt_ptr set\n", rt));
-	return rt;
+	return match;
 }
 
 struct rt6_info *rt6_lookup(struct in6_addr *daddr, struct in6_addr *saddr,
-			    int oif, int strict)
+			    int oif, int flags)
 {
 	struct fib6_node *fn;
 	struct rt6_info *rt;
 
-	start_bh_atomic();
+	read_lock_bh(&rt6_lock);
 	fn = fib6_lookup(&ip6_routing_table, daddr, saddr);
-	rt = rt6_device_match(fn->leaf, oif, strict);
-	atomic_inc(&rt->u.dst.use);
-	atomic_inc(&rt->u.dst.refcnt);
-	end_bh_atomic();
+	rt = rt6_device_match(fn->leaf, oif, !!(flags & RT6_LOOKUP_FLAG_STRICT));
+	dst_hold(&rt->u.dst);
+	rt->u.dst.__use++;
+	read_unlock_bh(&rt6_lock);
 
-	rt->u.dst.lastuse = jiffies;
+	if (!(flags & RT6_LOOKUP_FLAG_NOUSE))
+		rt->u.dst.lastuse = jiffies;
 	if (rt->u.dst.error == 0)
 		return rt;
 	dst_release(&rt->u.dst);
 	return NULL;
 }
 
+/* rt6_ins is called with FREE rt6_lock.
+   It takes new route entry, the addition fails by any reason the
+   route is freed. In any case, if caller does not hold it, it may
+   be destroyed.
+ */
+
 static int rt6_ins(struct rt6_info *rt)
 {
 	int err;
 
-	start_bh_atomic();
+	write_lock_bh(&rt6_lock);
 	err = fib6_add(&ip6_routing_table, rt);
-	end_bh_atomic();
+	write_unlock_bh(&rt6_lock);
 
 	return err;
 }
+
+/* No rt6_lock! If COW faild, the function returns dead route entry
+   with dst->error set to errno value.
+ */
 
 static struct rt6_info *rt6_cow(struct rt6_info *ort, struct in6_addr *daddr,
 				struct in6_addr *saddr)
@@ -291,6 +384,7 @@ static struct rt6_info *rt6_cow(struct rt6_info *ort, struct in6_addr *daddr,
 
 		rt->rt6i_dst.plen = 128;
 		rt->rt6i_flags |= RTF_CACHE;
+		rt->u.dst.flags |= DST_HOST;
 
 #ifdef CONFIG_IPV6_SUBTREES
 		if (rt->rt6i_src.plen && saddr) {
@@ -302,10 +396,13 @@ static struct rt6_info *rt6_cow(struct rt6_info *ort, struct in6_addr *daddr,
 		rt->rt6i_nexthop = ndisc_get_neigh(rt->rt6i_dev, &rt->rt6i_gateway);
 
 		dst_clone(&rt->u.dst);
+
 		err = rt6_ins(rt);
 		if (err == 0)
 			return rt;
+
 		rt->u.dst.error = err;
+
 		return rt;
 	}
 	dst_clone(&ip6_null_entry.u.dst);
@@ -362,8 +459,12 @@ void ip6_route_input(struct sk_buff *skb)
 	struct fib6_node *fn;
 	struct rt6_info *rt;
 	int strict;
+	int attempts = 3;
 
 	strict = ipv6_addr_type(&skb->nh.ipv6h->daddr) & (IPV6_ADDR_MULTICAST|IPV6_ADDR_LINKLOCAL);
+
+relookup:
+	read_lock_bh(&rt6_lock);
 
 	fn = fib6_lookup(&ip6_routing_table, &skb->nh.ipv6h->daddr,
 			 &skb->nh.ipv6h->saddr);
@@ -399,9 +500,17 @@ restart:
 
 	if (ip6_rt_policy == 0) {
 		if (!rt->rt6i_nexthop && !(rt->rt6i_flags & RTF_NONEXTHOP)) {
+			read_unlock_bh(&rt6_lock);
+
 			rt = rt6_cow(rt, &skb->nh.ipv6h->daddr,
 				     &skb->nh.ipv6h->saddr);
-			goto out;
+			
+			if (rt->u.dst.error != -EEXIST || --attempts <= 0)
+				goto out2;
+			/* Race condition! In the gap, when rt6_lock was
+			   released someone could insert this route.  Relookup.
+			 */
+			goto relookup;
 		}
 		dst_clone(&rt->u.dst);
 	} else {
@@ -413,8 +522,10 @@ restart:
 	}
 
 out:
+	read_unlock_bh(&rt6_lock);
+out2:
 	rt->u.dst.lastuse = jiffies;
-	atomic_inc(&rt->u.dst.refcnt);
+	rt->u.dst.__use++;
 	skb->dst = (struct dst_entry *) rt;
 }
 
@@ -423,10 +534,13 @@ struct dst_entry * ip6_route_output(struct sock *sk, struct flowi *fl)
 	struct fib6_node *fn;
 	struct rt6_info *rt;
 	int strict;
+	int attempts = 3;
 
 	strict = ipv6_addr_type(fl->nl_u.ip6_u.daddr) & (IPV6_ADDR_MULTICAST|IPV6_ADDR_LINKLOCAL);
 
-	start_bh_atomic();
+relookup:
+	read_lock_bh(&rt6_lock);
+
 	fn = fib6_lookup(&ip6_routing_table, fl->nl_u.ip6_u.daddr,
 			 fl->nl_u.ip6_u.saddr);
 
@@ -465,9 +579,18 @@ restart:
 
 	if (ip6_rt_policy == 0) {
 		if (!rt->rt6i_nexthop && !(rt->rt6i_flags & RTF_NONEXTHOP)) {
+			read_unlock_bh(&rt6_lock);
+
 			rt = rt6_cow(rt, fl->nl_u.ip6_u.daddr,
 				     fl->nl_u.ip6_u.saddr);
-			goto out;
+			
+			if (rt->u.dst.error != -EEXIST || --attempts <= 0)
+				goto out2;
+
+			/* Race condition! In the gap, when rt6_lock was
+			   released someone could insert this route.  Relookup.
+			 */
+			goto relookup;
 		}
 		dst_clone(&rt->u.dst);
 	} else {
@@ -479,9 +602,10 @@ restart:
 	}
 
 out:
+	read_unlock_bh(&rt6_lock);
+out2:
 	rt->u.dst.lastuse = jiffies;
-	atomic_inc(&rt->u.dst.refcnt);
-	end_bh_atomic();
+	rt->u.dst.__use++;
 	return &rt->u.dst;
 }
 
@@ -508,20 +632,38 @@ static struct dst_entry *ip6_dst_reroute(struct dst_entry *dst, struct sk_buff *
 	/*
 	 *	FIXME
 	 */
-	RDBG(("ip6_dst_reroute(%p,%p)[%p] (AIEEE)\n", dst, skb,
-	      __builtin_return_address(0)));
+	RT6_TRACE3(KERN_DEBUG "ip6_dst_reroute(%p,%p)[%p] (AIEEE)\n", dst, skb,
+	      __builtin_return_address(0));
 	return NULL;
 }
 
 static struct dst_entry *ip6_negative_advice(struct dst_entry *dst)
 {
-	dst_release(dst);
+	struct rt6_info *rt = (struct rt6_info *) dst;
+
+	if (rt) {
+		if (rt->rt6i_flags & RTF_CACHE)
+			ip6_del_rt(rt);
+		else
+			dst_release(dst);
+	}
 	return NULL;
 }
 
 static void ip6_link_failure(struct sk_buff *skb)
 {
+	struct rt6_info *rt;
+
 	icmpv6_send(skb, ICMPV6_DEST_UNREACH, ICMPV6_ADDR_UNREACH, 0, skb->dev);
+
+	rt = (struct rt6_info *) skb->dst;
+	if (rt) {
+		if (rt->rt6i_flags&RTF_CACHE) {
+			dst_set_expires(&rt->u.dst, 0);
+			rt->rt6i_flags |= RTF_EXPIRES;
+		} else if (rt->rt6i_node && (rt->rt6i_flags & RTF_DEFAULT))
+			rt->rt6i_node->fn_sernum = -1;
+	}
 }
 
 static int ip6_dst_gc()
@@ -530,8 +672,8 @@ static int ip6_dst_gc()
 	static unsigned long last_gc;
 	unsigned long now = jiffies;
 
-	start_bh_atomic();
-	if ((long)(now - last_gc) < ip6_rt_gc_min_interval)
+	if ((long)(now - last_gc) < ip6_rt_gc_min_interval &&
+	    atomic_read(&ip6_dst_ops.entries) <= ip6_rt_max_size)
 		goto out;
 
 	expire++;
@@ -542,47 +684,33 @@ static int ip6_dst_gc()
 
 out:
 	expire -= expire>>ip6_rt_gc_elasticity;
-	end_bh_atomic();
 	return (atomic_read(&ip6_dst_ops.entries) > ip6_rt_max_size);
 }
 
-/* Clean host part of a prefix. Not necessary in radix tree,
-   but results in cleaner routing tables.
-
-   Remove it only when all the things will work!
- */
-
-static void ipv6_wash_prefix(struct in6_addr *pfx, int plen)
+static int ipv6_get_mtu(struct net_device *dev)
 {
-	int b = plen&0x7;
-	int o = (plen + 7)>>3;
-
-	if (o < 16)
-		memset(pfx->s6_addr + o, 0, 16 - o);
-	if (b != 0)
-		pfx->s6_addr[plen>>3] &= (0xFF<<(8-b));
-}
-
-static int ipv6_get_mtu(struct device *dev)
-{
+	int mtu = IPV6_MIN_MTU;
 	struct inet6_dev *idev;
 
-	idev = ipv6_get_idev(dev);
-	if (idev)
-		return idev->cnf.mtu6;
-	else
-		return IPV6_MIN_MTU;
+	idev = in6_dev_get(dev);
+	if (idev) {
+		mtu = idev->cnf.mtu6;
+		in6_dev_put(idev);
+	}
+	return mtu;
 }
 
-static int ipv6_get_hoplimit(struct device *dev)
+static int ipv6_get_hoplimit(struct net_device *dev)
 {
+	int hoplimit = ipv6_devconf.hop_limit;
 	struct inet6_dev *idev;
 
-	idev = ipv6_get_idev(dev);
-	if (idev)
-		return idev->cnf.hop_limit;
-	else
-		return ipv6_devconf.hop_limit;
+	idev = in6_dev_get(dev);
+	if (idev) {
+		hoplimit = idev->cnf.hop_limit;
+		in6_dev_put(idev);
+	}
+	return hoplimit;
 }
 
 /*
@@ -593,7 +721,7 @@ int ip6_route_add(struct in6_rtmsg *rtmsg)
 {
 	int err;
 	struct rt6_info *rt;
-	struct device *dev = NULL;
+	struct net_device *dev = NULL;
 	int addr_type;
 
 	if (rtmsg->rtmsg_dst_len > 128 || rtmsg->rtmsg_src_len > 128)
@@ -605,7 +733,7 @@ int ip6_route_add(struct in6_rtmsg *rtmsg)
 	if (rtmsg->rtmsg_metric == 0)
 		rtmsg->rtmsg_metric = IP6_RT_PRIO_USER;
 
-	rt = dst_alloc(sizeof(struct rt6_info), &ip6_dst_ops);
+	rt = dst_alloc(&ip6_dst_ops);
 
 	if (rt == NULL)
 		return -ENOMEM;
@@ -629,14 +757,14 @@ int ip6_route_add(struct in6_rtmsg *rtmsg)
 			goto out;
 	}
 
-	ipv6_addr_copy(&rt->rt6i_dst.addr, &rtmsg->rtmsg_dst);
 	rt->rt6i_dst.plen = rtmsg->rtmsg_dst_len;
-	ipv6_wash_prefix(&rt->rt6i_dst.addr, rt->rt6i_dst.plen);
+	if (rt->rt6i_dst.plen == 128)
+	       rt->u.dst.flags = DST_HOST;
+	ipv6_addr_prefix(&rt->rt6i_dst.addr, &rtmsg->rtmsg_dst, rt->rt6i_dst.plen);
 
 #ifdef CONFIG_IPV6_SUBTREES
-	ipv6_addr_copy(&rt->rt6i_src.addr, &rtmsg->rtmsg_src);
 	rt->rt6i_src.plen = rtmsg->rtmsg_src_len;
-	ipv6_wash_prefix(&rt->rt6i_src.addr, rt->rt6i_src.plen);
+	ipv6_addr_prefix(&rt->rt6i_src.addr, &rtmsg->rtmsg_src, rt->rt6i_src.plen);
 #endif
 
 	rt->rt6i_metric = rtmsg->rtmsg_metric;
@@ -646,7 +774,10 @@ int ip6_route_add(struct in6_rtmsg *rtmsg)
 	 */
 	if ((rtmsg->rtmsg_flags&RTF_REJECT) ||
 	    (dev && (dev->flags&IFF_LOOPBACK) && !(addr_type&IPV6_ADDR_LOOPBACK))) {
+		if (dev)
+			dev_put(dev);
 		dev = &loopback_dev;
+		dev_hold(dev);
 		rt->u.dst.output = ip6_pkt_discard;
 		rt->u.dst.input = ip6_pkt_discard;
 		rt->u.dst.error = -ENETUNREACH;
@@ -676,14 +807,22 @@ int ip6_route_add(struct in6_rtmsg *rtmsg)
 			if (!(gwa_type&IPV6_ADDR_UNICAST))
 				goto out;
 
-			grt = rt6_lookup(gw_addr, NULL, rtmsg->rtmsg_ifindex, 1);
+			grt = rt6_lookup(gw_addr, NULL, rtmsg->rtmsg_ifindex, RT6_LOOKUP_FLAG_STRICT);
 
 			err = -EHOSTUNREACH;
 			if (grt == NULL)
 				goto out;
+			if (dev) {
+				if (dev != grt->rt6i_dev) {
+					dst_release(&grt->u.dst);
+					goto out;
+				}
+			} else {
+				dev = grt->rt6i_dev;
+				dev_hold(dev);
+			}
 			if (!(grt->rt6i_flags&RTF_GATEWAY))
 				err = 0;
-			dev = grt->rt6i_dev;
 			dst_release(&grt->u.dst);
 
 			if (err)
@@ -699,10 +838,12 @@ int ip6_route_add(struct in6_rtmsg *rtmsg)
 		goto out;
 
 	if (rtmsg->rtmsg_flags & (RTF_GATEWAY|RTF_NONEXTHOP)) {
-		rt->rt6i_nexthop = ndisc_get_neigh(dev, &rt->rt6i_gateway);
-		err = -ENOMEM;
-		if (rt->rt6i_nexthop == NULL)
+		rt->rt6i_nexthop = __neigh_lookup_errno(&nd_tbl, &rt->rt6i_gateway, dev);
+		if (IS_ERR(rt->rt6i_nexthop)) {
+			err = PTR_ERR(rt->rt6i_nexthop);
+			rt->rt6i_nexthop = NULL;
 			goto out;
+		}
 	}
 
 	if (ipv6_addr_is_multicast(&rt->rt6i_dst.addr))
@@ -713,11 +854,19 @@ int ip6_route_add(struct in6_rtmsg *rtmsg)
 
 install_route:
 	rt->u.dst.pmtu = ipv6_get_mtu(dev);
-	rt->u.dst.rtt = TCP_TIMEOUT_INIT;
-	rt->rt6i_dev = dev;
+	rt->u.dst.advmss = max_t(unsigned int, rt->u.dst.pmtu - 60, ip6_rt_min_advmss);
+	/* Maximal non-jumbo IPv6 payload is 65535 and corresponding
+	   MSS is 65535 - tcp_header_size. 65535 is also valid and
+	   means: "any MSS, rely only on pmtu discovery"
+	 */
+	if (rt->u.dst.advmss > 65535-20)
+		rt->u.dst.advmss = 65535;
+	rt->u.dst.dev = dev;
 	return rt6_ins(rt);
 
 out:
+	if (dev)
+		dev_put(dev);
 	dst_free((struct dst_entry *) rt);
 	return err;
 }
@@ -726,10 +875,16 @@ int ip6_del_rt(struct rt6_info *rt)
 {
 	int err;
 
-	start_bh_atomic();
+	write_lock_bh(&rt6_lock);
+
+	spin_lock_bh(&rt6_dflt_lock);
 	rt6_dflt_pointer = NULL;
+	spin_unlock_bh(&rt6_dflt_lock);
+
+	dst_release(&rt->u.dst);
+
 	err = fib6_del(rt);
-	end_bh_atomic();
+	write_unlock_bh(&rt6_lock);
 
 	return err;
 }
@@ -740,7 +895,7 @@ int ip6_route_del(struct in6_rtmsg *rtmsg)
 	struct rt6_info *rt;
 	int err = -ESRCH;
 
-	start_bh_atomic();
+	read_lock_bh(&rt6_lock);
 
 	fn = fib6_locate(&ip6_routing_table,
 			 &rtmsg->rtmsg_dst, rtmsg->rtmsg_dst_len,
@@ -758,112 +913,16 @@ int ip6_route_del(struct in6_rtmsg *rtmsg)
 			if (rtmsg->rtmsg_metric &&
 			    rtmsg->rtmsg_metric != rt->rt6i_metric)
 				continue;
-			err = ip6_del_rt(rt);
-			break;
+			dst_clone(&rt->u.dst);
+			read_unlock_bh(&rt6_lock);
+
+			return ip6_del_rt(rt);
 		}
 	}
-	end_bh_atomic();
+	read_unlock_bh(&rt6_lock);
 
 	return err;
 }
-
-#ifdef CONFIG_IPV6_NETLINK
-/*
- *	NETLINK interface
- *	routing socket moral equivalent
- */
-
-static int rt6_msgrcv(int unit, struct sk_buff *skb)
-{
-	int count = 0;
-	struct in6_rtmsg *rtmsg;
-	int err;
-
-	rtnl_lock();
-	while (skb->len) {
-		if (skb->len < sizeof(struct in6_rtmsg)) {
-			count = -EINVAL;
-			goto out;
-		}
-		
-		rtmsg = (struct in6_rtmsg *) skb->data;
-		skb_pull(skb, sizeof(struct in6_rtmsg));
-		count += sizeof(struct in6_rtmsg);
-
-		switch (rtmsg->rtmsg_type) {
-		case RTMSG_NEWROUTE:
-			err = ip6_route_add(rtmsg);
-			break;
-		case RTMSG_DELROUTE:
-			err = ip6_route_del(rtmsg);
-			break;
-		default:
-			count = -EINVAL;
-			goto out;
-		};
-	}
-
-out:
-	rtnl_unlock();
-	kfree_skb(skb);	
-	return count;
-}
-
-static void rt6_sndrtmsg(struct in6_rtmsg *rtmsg)
-{
-	struct sk_buff *skb;
-	
-	skb = alloc_skb(sizeof(struct in6_rtmsg), GFP_ATOMIC);
-	if (skb == NULL)
-		return;
-
-	memcpy(skb_put(skb, sizeof(struct in6_rtmsg)), &rtmsg,
-	       sizeof(struct in6_rtmsg));
-	
-	if (netlink_post(NETLINK_ROUTE6, skb))
-		kfree_skb(skb);
-}
-
-void rt6_sndmsg(int type, struct in6_addr *dst, struct in6_addr *src,
-		struct in6_addr *gw, struct device *dev, 
-		int dstlen, int srclen,	int metric, __u32 flags)
-{
-	struct sk_buff *skb;
-	struct in6_rtmsg *msg;
-	
-	skb = alloc_skb(sizeof(struct in6_rtmsg), GFP_ATOMIC);
-	if (skb == NULL)
-		return;
-
-	msg = (struct in6_rtmsg *) skb_put(skb, sizeof(struct in6_rtmsg));
-
-	memset(msg, 0, sizeof(struct in6_rtmsg));
-	
-	msg->rtmsg_type = type;
-
-	if (dst)
-		ipv6_addr_copy(&msg->rtmsg_dst, dst);
-
-	if (src) {
-		ipv6_addr_copy(&msg->rtmsg_src, src);
-		msg->rtmsg_src_len = srclen;
-	}
-
-	if (gw)
-		ipv6_addr_copy(&msg->rtmsg_gateway, gw);
-
-	msg->rtmsg_dst_len = dstlen;
-	msg->rtmsg_metric = metric;
-
-	if (dev)
-		msg->rtmsg_ifindex = dev->ifindex;
-
-	msg->rtmsg_flags = flags;
-
-	if (netlink_post(NETLINK_ROUTE6, skb))
-		kfree_skb(skb);
-}
-#endif /* CONFIG_IPV6_NETLINK */
 
 /*
  *	Handle redirects
@@ -874,7 +933,7 @@ void rt6_redirect(struct in6_addr *dest, struct in6_addr *saddr,
 	struct rt6_info *rt, *nrt;
 
 	/* Locate old route to this destination. */
-	rt = rt6_lookup(dest, NULL, neigh->dev->ifindex, 1);
+	rt = rt6_lookup(dest, NULL, neigh->dev->ifindex, RT6_LOOKUP_FLAG_STRICT);
 
 	if (rt == NULL)
 		return;
@@ -902,12 +961,6 @@ void rt6_redirect(struct in6_addr *dest, struct in6_addr *saddr,
 	if (!(rt->rt6i_flags&RTF_GATEWAY))
 		goto out;
 
-#if !defined(CONFIG_IPV6_EUI64) || defined(CONFIG_IPV6_NO_PB)
-	/*
-	 *	During transition gateways have more than
-	 *	one link local address. Certainly, it is violation
-	 *	of basic principles, but it is temparary.
-	 */
 	/*
 	 *	RFC 1970 specifies that redirects should only be
 	 *	accepted if they come from the nexthop to the target.
@@ -920,23 +973,25 @@ void rt6_redirect(struct in6_addr *dest, struct in6_addr *saddr,
 		if (rt->rt6i_flags & RTF_DEFAULT) {
 			struct rt6_info *rt1;
 
+			read_lock(&rt6_lock);
 			for (rt1 = ip6_routing_table.leaf; rt1; rt1 = rt1->u.next) {
 				if (!ipv6_addr_cmp(saddr, &rt1->rt6i_gateway)) {
 					dst_clone(&rt1->u.dst);
 					dst_release(&rt->u.dst);
+					read_unlock(&rt6_lock);
 					rt = rt1;
 					goto source_ok;
 				}
 			}
+			read_unlock(&rt6_lock);
 		}
 		if (net_ratelimit())
-			printk(KERN_DEBUG "rt6_redirect: source isn't a valid nexthop "
+			RT6_TRACE2(KERN_DEBUG "rt6_redirect: source isn't a valid nexthop "
 			       "for redirect target\n");
 		goto out;
 	}
 
 source_ok:
-#endif
 
 	/*
 	 *	We have finally decided to accept it.
@@ -952,21 +1007,24 @@ source_ok:
 
 	ipv6_addr_copy(&nrt->rt6i_dst.addr, dest);
 	nrt->rt6i_dst.plen = 128;
+	nrt->u.dst.flags |= DST_HOST;
 
 	ipv6_addr_copy(&nrt->rt6i_gateway, (struct in6_addr*)neigh->primary_key);
 	nrt->rt6i_nexthop = neigh_clone(neigh);
 	/* Reset pmtu, it may be better */
 	nrt->u.dst.pmtu = ipv6_get_mtu(neigh->dev);
+	nrt->u.dst.advmss = max_t(unsigned int, nrt->u.dst.pmtu - 60, ip6_rt_min_advmss);
+	if (rt->u.dst.advmss > 65535-20)
+		rt->u.dst.advmss = 65535;
 	nrt->rt6i_hoplimit = ipv6_get_hoplimit(neigh->dev);
 
 	if (rt6_ins(nrt))
 		goto out;
 
-	/* Sic! rt6_redirect is called by bh, so that it is allowed */
-	dst_release(&rt->u.dst);
-	if (rt->rt6i_flags&RTF_CACHE)
+	if (rt->rt6i_flags&RTF_CACHE) {
 		ip6_del_rt(rt);
-	return;
+		return;
+	}
 
 out:
         dst_release(&rt->u.dst);
@@ -979,13 +1037,13 @@ out:
  */
 
 void rt6_pmtu_discovery(struct in6_addr *daddr, struct in6_addr *saddr,
-			struct device *dev, u32 pmtu)
+			struct net_device *dev, u32 pmtu)
 {
 	struct rt6_info *rt, *nrt;
 
 	if (pmtu < IPV6_MIN_MTU) {
 		if (net_ratelimit())
-			printk(KERN_DEBUG "rt6_pmtu_discovery: invalid MTU value %d\n",
+			RT6_TRACE2(KERN_DEBUG "rt6_pmtu_discovery: invalid MTU value %d\n",
 			       pmtu);
 		return;
 	}
@@ -1009,12 +1067,10 @@ void rt6_pmtu_discovery(struct in6_addr *daddr, struct in6_addr *saddr,
 	   when cache entry will expire old pmtu
 	   would return automatically.
 	 */
-	if (rt->rt6i_dst.plen == 128) {
-		/*
-		 *	host route
-		 */
+	if (rt->rt6i_flags & RTF_CACHE) {
 		rt->u.dst.pmtu = pmtu;
-		rt->rt6i_flags |= RTF_MODIFIED;
+		dst_set_expires(&rt->u.dst, ip6_rt_mtu_expires);
+		rt->rt6i_flags |= RTF_MODIFIED|RTF_EXPIRES;
 		goto out;
 	}
 
@@ -1025,17 +1081,22 @@ void rt6_pmtu_discovery(struct in6_addr *daddr, struct in6_addr *saddr,
 	 */
 	if (!rt->rt6i_nexthop && !(rt->rt6i_flags & RTF_NONEXTHOP)) {
 		nrt = rt6_cow(rt, daddr, saddr);
-		nrt->u.dst.pmtu = pmtu;
-		nrt->rt6i_flags |= RTF_DYNAMIC;
-		dst_release(&nrt->u.dst);
+		if (!nrt->u.dst.error) {
+			nrt->u.dst.pmtu = pmtu;
+			dst_set_expires(&rt->u.dst, ip6_rt_mtu_expires);
+			nrt->rt6i_flags |= RTF_DYNAMIC|RTF_EXPIRES;
+			dst_release(&nrt->u.dst);
+		}
 	} else {
 		nrt = ip6_rt_copy(rt);
 		if (nrt == NULL)
 			goto out;
 		ipv6_addr_copy(&nrt->rt6i_dst.addr, daddr);
 		nrt->rt6i_dst.plen = 128;
+		nrt->u.dst.flags |= DST_HOST;
 		nrt->rt6i_nexthop = neigh_clone(rt->rt6i_nexthop);
-		nrt->rt6i_flags |= (RTF_DYNAMIC | RTF_CACHE);
+		dst_set_expires(&rt->u.dst, ip6_rt_mtu_expires);
+		nrt->rt6i_flags |= RTF_DYNAMIC|RTF_CACHE|RTF_EXPIRES;
 		nrt->u.dst.pmtu = pmtu;
 		rt6_ins(nrt);
 	}
@@ -1052,24 +1113,23 @@ static struct rt6_info * ip6_rt_copy(struct rt6_info *ort)
 {
 	struct rt6_info *rt;
 
-	rt = dst_alloc(sizeof(struct rt6_info), &ip6_dst_ops);
-	
+	rt = dst_alloc(&ip6_dst_ops);
+
 	if (rt) {
 		rt->u.dst.input = ort->u.dst.input;
 		rt->u.dst.output = ort->u.dst.output;
 
-		rt->u.dst.pmtu = ort->u.dst.pmtu;
-		rt->u.dst.rtt = ort->u.dst.rtt;
-		rt->u.dst.window = ort->u.dst.window;
-		rt->u.dst.mxlock = ort->u.dst.mxlock;
+		memcpy(&rt->u.dst.mxlock, &ort->u.dst.mxlock, RTAX_MAX*sizeof(unsigned));
 		rt->u.dst.dev = ort->u.dst.dev;
+		if (rt->u.dst.dev)
+			dev_hold(rt->u.dst.dev);
 		rt->u.dst.lastuse = jiffies;
 		rt->rt6i_hoplimit = ort->rt6i_hoplimit;
 		rt->rt6i_expires = 0;
 
 		ipv6_addr_copy(&rt->rt6i_gateway, &ort->rt6i_gateway);
 		rt->rt6i_flags = ort->rt6i_flags & ~RTF_EXPIRES;
-		rt->rt6i_metric = ort->rt6i_metric;
+		rt->rt6i_metric = 0;
 
 		memcpy(&rt->rt6i_dst, &ort->rt6i_dst, sizeof(struct rt6key));
 #ifdef CONFIG_IPV6_SUBTREES
@@ -1079,14 +1139,53 @@ static struct rt6_info * ip6_rt_copy(struct rt6_info *ort)
 	return rt;
 }
 
-struct rt6_info *rt6_get_dflt_router(struct in6_addr *addr, struct device *dev)
+int rt6_get_dfltrt(char *buffer, char **start, off_t offset, int length, int dummy)
+{
+/*
+ *      for /proc/net/rt6_default
+ */
+	int len = 0;
+	char buf1[128];
+	struct rt6_info *rt;
+
+	if (rt6_dflt_pointer) {
+		in6_ntop(&rt6_dflt_pointer->rt6i_gateway, buf1);
+		goto out;
+	}
+
+	read_lock_bh(&rt6_lock);
+	for (rt = ip6_routing_table.leaf; rt; rt = rt->u.next) {
+		if (rt->rt6i_flags & RTF_DEFAULT) {
+			in6_ntop(&rt->rt6i_gateway, buf1);
+			break;
+		}
+		if (rt->u.next == NULL) {
+			strcpy(buf1, "no default router");
+			break;
+		}
+	}
+	read_unlock_bh(&rt6_lock);
+
+out:
+	len += sprintf(buffer+len, "%s\n", buf1);
+	*start = buffer + offset;
+	len -= offset;
+	if (len > length)
+		len = length;
+	return len;
+}
+
+
+
+
+struct rt6_info *rt6_get_dflt_router(struct in6_addr *addr, struct net_device *dev)
 {	
 	struct rt6_info *rt;
 	struct fib6_node *fn;
 
 	fn = &ip6_routing_table;
 
-	start_bh_atomic();
+	write_lock_bh(&rt6_lock);
 	for (rt = fn->leaf; rt; rt=rt->u.next) {
 		if (dev == rt->rt6i_dev &&
 		    ipv6_addr_cmp(&rt->rt6i_gateway, addr) == 0)
@@ -1094,12 +1193,12 @@ struct rt6_info *rt6_get_dflt_router(struct in6_addr *addr, struct device *dev)
 	}
 	if (rt)
 		dst_clone(&rt->u.dst);
-	end_bh_atomic();
+	write_unlock_bh(&rt6_lock);
 	return rt;
 }
 
 struct rt6_info *rt6_add_dflt_router(struct in6_addr *gwaddr,
-				     struct device *dev)
+				     struct net_device *dev)
 {
 	struct in6_rtmsg rtmsg;
 
@@ -1126,14 +1225,23 @@ void rt6_purge_dflt_routers(int last_resort)
 		flags = RTF_DEFAULT | RTF_ADDRCONF;	
 
 restart:
-	rt6_dflt_pointer = NULL;
-
+	read_lock_bh(&rt6_lock);
 	for (rt = ip6_routing_table.leaf; rt; rt = rt->u.next) {
 		if (rt->rt6i_flags & flags) {
+			dst_hold(&rt->u.dst);
+
+			spin_lock_bh(&rt6_dflt_lock);
+			rt6_dflt_pointer = NULL;
+			spin_unlock_bh(&rt6_dflt_lock);
+
+			read_unlock_bh(&rt6_lock);
+
 			ip6_del_rt(rt);
+
 			goto restart;
 		}
 	}
+	read_unlock_bh(&rt6_lock);
 }
 
 int ipv6_route_ioctl(unsigned int cmd, void *arg)
@@ -1141,7 +1249,6 @@ int ipv6_route_ioctl(unsigned int cmd, void *arg)
 	struct in6_rtmsg rtmsg;
 	int err;
 
-	RDBG(("ipv6_route_ioctl(%d,%p)\n", cmd, arg));
 	switch(cmd) {
 	case SIOCADDRT:		/* Add a route */
 	case SIOCDELRT:		/* Delete a route */
@@ -1162,13 +1269,9 @@ int ipv6_route_ioctl(unsigned int cmd, void *arg)
 			break;
 		default:
 			err = -EINVAL;
-		};
+		}
 		rtnl_unlock();
 
-#ifdef CONFIG_IPV6_NETLINK
-		if (err == 0)
-				rt6_sndrtmsg(&rtmsg);
-#endif
 		return err;
 	};
 
@@ -1181,8 +1284,11 @@ int ipv6_route_ioctl(unsigned int cmd, void *arg)
 
 int ip6_pkt_discard(struct sk_buff *skb)
 {
-	ipv6_statistics.Ip6OutNoRoutes++;
-	icmpv6_send(skb, ICMPV6_DEST_UNREACH, ICMPV6_ADDR_UNREACH, 0, skb->dev);
+	struct inet6_dev *idev = in6_dev_get(skb->dev);
+	IP6_INC_STATS(idev,Ip6OutNoRoutes);
+	icmpv6_send(skb, ICMPV6_DEST_UNREACH, ICMPV6_NOROUTE, 0, skb->dev);
+	if (idev)
+		in6_dev_put(idev);
 	kfree_skb(skb);
 	return 0;
 }
@@ -1191,19 +1297,29 @@ int ip6_pkt_discard(struct sk_buff *skb)
  *	Add address
  */
 
-int ip6_rt_addr_add(struct in6_addr *addr, struct device *dev)
+int ip6_rt_addr_add(struct in6_addr *addr, struct net_device *dev)
 {
 	struct rt6_info *rt;
 
-	rt = dst_alloc(sizeof(struct rt6_info), &ip6_dst_ops);
+	rt = dst_alloc(&ip6_dst_ops);
 	if (rt == NULL)
 		return -ENOMEM;
-	
+
+	rt->u.dst.flags = DST_HOST;
 	rt->u.dst.input = ip6_input;
 	rt->u.dst.output = ip6_output;
-	rt->rt6i_dev = dev_get("lo");
-	rt->u.dst.rtt = TCP_TIMEOUT_INIT;
+	rt->rt6i_dev = dev_get_by_name("lo");
+	if (rt->rt6i_dev == NULL) {
+		if (net_ratelimit())
+			printk(KERN_WARNING
+				"ip6_rt_addr_addr(): cannot find loopback device.\n");
+		dst_free((struct dst_entry *) rt);
+		return -ENODEV;
+	}
 	rt->u.dst.pmtu = ipv6_get_mtu(rt->rt6i_dev);
+	rt->u.dst.advmss = max_t(unsigned int, rt->u.dst.pmtu - 60, ip6_rt_min_advmss);
+	if (rt->u.dst.advmss > 65535-20)
+		rt->u.dst.advmss = 65535;
 	rt->rt6i_hoplimit = ipv6_get_hoplimit(rt->rt6i_dev);
 	rt->u.dst.obsolete = -1;
 
@@ -1225,16 +1341,17 @@ int ip6_rt_addr_add(struct in6_addr *addr, struct device *dev)
    disappeared before calling this function.
  */
 
-int ip6_rt_addr_del(struct in6_addr *addr, struct device *dev)
+int ip6_rt_addr_del(struct in6_addr *addr, struct net_device *dev)
 {
 	struct rt6_info *rt;
 	int err = -ENOENT;
 
-	rt = rt6_lookup(addr, NULL, loopback_dev.ifindex, 1);
+	rt = rt6_lookup(addr, NULL, loopback_dev.ifindex, RT6_LOOKUP_FLAG_STRICT);
 	if (rt) {
 		if (rt->rt6i_dst.plen == 128)
-			err= ip6_del_rt(rt);
-		dst_release(&rt->u.dst);
+			err = ip6_del_rt(rt);
+		else
+			dst_release(&rt->u.dst);
 	}
 
 	return err;
@@ -1313,7 +1430,7 @@ static struct rt6_info *rt6_flow_lookup(struct rt6_info *rt,
 				frule = sprt->rt6i_flowr;
 #if RT6_DEBUG >= 2
 				if (frule == NULL) {
-					printk(KERN_DEBUG "NULL flowr\n");
+					RDBG1(KERN_DEBUG "NULL flowr\n");
 					goto error;
 				}
 #endif
@@ -1359,20 +1476,22 @@ static int fib6_ifdown(struct rt6_info *rt, void *arg)
 {
 	if (((void*)rt->rt6i_dev == arg || arg == NULL) &&
 	    rt != &ip6_null_entry) {
-		RT6_TRACE("deleted by ifdown %p\n", rt);
+		RT6_TRACE3(KERN_DEBUG "deleted by ifdown %p\n", rt);
 		return -1;
 	}
 	return 0;
 }
 
-void rt6_ifdown(struct device *dev)
+void rt6_ifdown(struct net_device *dev)
 {
+	write_lock_bh(&rt6_lock);
 	fib6_clean_tree(&ip6_routing_table, fib6_ifdown, 0, dev);
+	write_unlock_bh(&rt6_lock);
 }
 
 struct rt6_mtu_change_arg
 {
-	struct device *dev;
+	struct net_device *dev;
 	unsigned mtu;
 };
 
@@ -1381,26 +1500,30 @@ static int rt6_mtu_change_route(struct rt6_info *rt, void *p_arg)
 	struct rt6_mtu_change_arg *arg = (struct rt6_mtu_change_arg *) p_arg;
 
 	/* In IPv6 pmtu discovery is not optional,
-	   so that RTAX_MTU lock cannot dissable it.
+	   so that RTAX_MTU lock cannot disable it.
 	   We still use this lock to block changes
 	   caused by addrconf/ndisc.
-	   */
+	*/
 	if (rt->rt6i_dev == arg->dev &&
+	    rt->u.dst.pmtu > arg->mtu &&
 	    !(rt->u.dst.mxlock&(1<<RTAX_MTU)))
 		rt->u.dst.pmtu = arg->mtu;
+	rt->u.dst.advmss = max_t(unsigned int, arg->mtu - 60, ip6_rt_min_advmss);
+	if (rt->u.dst.advmss > 65535-20)
+		rt->u.dst.advmss = 65535;
 	return 0;
 }
 
-void rt6_mtu_change(struct device *dev, unsigned mtu)
+void rt6_mtu_change(struct net_device *dev, unsigned mtu)
 {
 	struct rt6_mtu_change_arg arg;
 
 	arg.dev = dev;
 	arg.mtu = mtu;
+	read_lock_bh(&rt6_lock);
 	fib6_clean_tree(&ip6_routing_table, rt6_mtu_change_route, 0, &arg);
+	read_unlock_bh(&rt6_lock);
 }
-
-#ifdef CONFIG_RTNETLINK
 
 static int inet6_rtm_to_rtmsg(struct rtmsg *r, struct rtattr **rta,
 			      struct in6_rtmsg *rtmsg)
@@ -1477,7 +1600,6 @@ static int rt6_fill_node(struct sk_buff *skb, struct rt6_info *rt,
 	struct rtmsg *rtm;
 	struct nlmsghdr  *nlh;
 	unsigned char	 *b = skb->tail;
-	struct rtattr *mx;
 	struct rta_cacheinfo ci;
 
 	nlh = NLMSG_PUT(skb, pid, seq, type, sizeof(*rtm));
@@ -1521,23 +1643,12 @@ static int rt6_fill_node(struct sk_buff *skb, struct rt6_info *rt,
 	if (iif)
 		RTA_PUT(skb, RTA_IIF, 4, &iif);
 	else if (dst) {
-		struct inet6_ifaddr *ifp = ipv6_get_saddr(&rt->u.dst, dst);
-		if (ifp)
-			RTA_PUT(skb, RTA_PREFSRC, 16, &ifp->addr);
+		struct in6_addr saddr_buf;
+		if (ipv6_get_saddr(&rt->u.dst, dst, &saddr_buf) == 0)
+			RTA_PUT(skb, RTA_PREFSRC, 16, &saddr_buf);
 	}
-	mx = (struct rtattr*)skb->tail;
-	RTA_PUT(skb, RTA_METRICS, 0, NULL);
-	if (rt->u.dst.mxlock)
-		RTA_PUT(skb, RTAX_LOCK, sizeof(unsigned), &rt->u.dst.mxlock);
-	if (rt->u.dst.pmtu)
-		RTA_PUT(skb, RTAX_MTU, sizeof(unsigned), &rt->u.dst.pmtu);
-	if (rt->u.dst.window)
-		RTA_PUT(skb, RTAX_WINDOW, sizeof(unsigned), &rt->u.dst.window);
-	if (rt->u.dst.rtt)
-		RTA_PUT(skb, RTAX_RTT, sizeof(unsigned), &rt->u.dst.rtt);
-	mx->rta_len = skb->tail - (u8*)mx;
-	if (mx->rta_len == RTA_LENGTH(0))
-		skb_trim(skb, (u8*)mx - skb->data);
+	if (rtnetlink_put_metrics(skb, &rt->u.dst.mxlock) < 0)
+		goto rtattr_failure;
 	if (rt->u.dst.neighbour)
 		RTA_PUT(skb, RTA_GATEWAY, 16, &rt->u.dst.neighbour->primary_key);
 	if (rt->u.dst.dev)
@@ -1548,9 +1659,12 @@ static int rt6_fill_node(struct sk_buff *skb, struct rt6_info *rt,
 		ci.rta_expires = rt->rt6i_expires - jiffies;
 	else
 		ci.rta_expires = 0;
-	ci.rta_used = atomic_read(&rt->u.dst.refcnt);
-	ci.rta_clntref = atomic_read(&rt->u.dst.use);
+	ci.rta_used = rt->u.dst.__use;
+	ci.rta_clntref = atomic_read(&rt->u.dst.__refcnt);
 	ci.rta_error = rt->u.dst.error;
+	ci.rta_id = 0;
+	ci.rta_ts = 0;
+	ci.rta_tsage = 0;
 	RTA_PUT(skb, RTA_CACHEINFO, sizeof(ci), &ci);
 	nlh->nlmsg_len = skb->tail - b;
 	return skb->len;
@@ -1587,21 +1701,24 @@ static int fib6_dump_node(struct fib6_walker_t *w)
 	return 0;
 }
 
-static int fib6_dump_done(struct netlink_callback *cb)
+static void fib6_dump_end(struct netlink_callback *cb)
 {
 	struct fib6_walker_t *w = (void*)cb->args[0];
 
 	if (w) {
 		cb->args[0] = 0;
-		start_bh_atomic();
 		fib6_walker_unlink(w);
-		end_bh_atomic();
 		kfree(w);
 	}
 	if (cb->args[1]) {
 		cb->done = (void*)cb->args[1];
 		cb->args[1] = 0;
 	}
+}
+
+static int fib6_dump_done(struct netlink_callback *cb)
+{
+	fib6_dump_end(cb);
 	return cb->done(cb);
 }
 
@@ -1626,33 +1743,37 @@ int inet6_dump_fib(struct sk_buff *skb, struct netlink_callback *cb)
 		/*
 		 * 2. allocate and initialize walker.
 		 */
-		w = kmalloc(sizeof(*w), GFP_KERNEL);
+		w = kmalloc(sizeof(*w), GFP_ATOMIC);
 		if (w == NULL)
 			return -ENOMEM;
-		RT6_TRACE("dump<%p", w);
+		RT6_TRACE3(KERN_DEBUG "dump<%p", w);
 		memset(w, 0, sizeof(*w));
 		w->root = &ip6_routing_table;
 		w->func = fib6_dump_node;
 		w->args = &arg;
 		cb->args[0] = (long)w;
-		start_bh_atomic();
+		read_lock_bh(&rt6_lock);
 		res = fib6_walk(w);
-		end_bh_atomic();
+		read_unlock_bh(&rt6_lock);
 	} else {
 		w->args = &arg;
-		start_bh_atomic();
+		read_lock_bh(&rt6_lock);
 		res = fib6_walk_continue(w);
-		end_bh_atomic();
+		read_unlock_bh(&rt6_lock);
 	}
 #if RT6_DEBUG >= 3
 	if (res <= 0 && skb->len == 0)
-		RT6_TRACE("%p>dump end\n", w);
+		RT6_TRACE3("%p>dump end\n", w);
 #endif
+	res = res < 0 ? res : skb->len;
 	/* res < 0 is an error. (really, impossible)
 	   res == 0 means that dump is complete, but skb still can contain data.
 	   res > 0 dump is not complete, but frame is full.
 	 */
-	return res < 0 ? res : skb->len;
+	/* Destroy walker, if dump of this table is complete. */
+	if (res <= 0)
+		fib6_dump_end(cb);
+	return res;
 }
 
 int inet6_rtm_getroute(struct sk_buff *in_skb, struct nlmsghdr* nlh, void *arg)
@@ -1688,8 +1809,8 @@ int inet6_rtm_getroute(struct sk_buff *in_skb, struct nlmsghdr* nlh, void *arg)
 		memcpy(&iif, RTA_DATA(rta[RTA_IIF-1]), sizeof(int));
 
 	if (iif) {
-		struct device *dev;
-		dev = dev_get_by_index(iif);
+		struct net_device *dev;
+		dev = __dev_get_by_index(iif);
 		if (!dev)
 			return -ENODEV;
 	}
@@ -1722,7 +1843,7 @@ void inet6_rt_notify(int event, struct rt6_info *rt)
 	struct sk_buff *skb;
 	int size = NLMSG_SPACE(sizeof(struct rtmsg)+256);
 
-	skb = alloc_skb(size, GFP_ATOMIC);
+	skb = alloc_skb(size, gfp_any());
 	if (!skb) {
 		netlink_set_err(rtnl, 0, RTMGRP_IPV6_ROUTE, ENOBUFS);
 		return;
@@ -1733,10 +1854,8 @@ void inet6_rt_notify(int event, struct rt6_info *rt)
 		return;
 	}
 	NETLINK_CB(skb).dst_groups = RTMGRP_IPV6_ROUTE;
-	netlink_broadcast(rtnl, skb, 0, RTMGRP_IPV6_ROUTE, GFP_ATOMIC);
+	netlink_broadcast(rtnl, skb, 0, RTMGRP_IPV6_ROUTE, gfp_any());
 }
-
-#endif
 
 /*
  *	/proc
@@ -1803,14 +1922,13 @@ static int rt6_info_route(struct rt6_info *rt, void *p_arg)
 	}
 	arg->len += sprintf(arg->buffer + arg->len,
 			    " %08x %08x %08x %08x %8s\n",
-			    rt->rt6i_metric, atomic_read(&rt->u.dst.use),
-			    atomic_read(&rt->u.dst.refcnt), rt->rt6i_flags, 
+			    rt->rt6i_metric, atomic_read(&rt->u.dst.__refcnt),
+			    rt->u.dst.__use, rt->rt6i_flags, 
 			    rt->rt6i_dev ? rt->rt6i_dev->name : "");
 	return 0;
 }
 
-static int rt6_proc_info(char *buffer, char **start, off_t offset, int length,
-			 int dummy)
+static int rt6_proc_info(char *buffer, char **start, off_t offset, int length)
 {
 	struct rt6_proc_arg arg;
 	arg.buffer = buffer;
@@ -1819,7 +1937,9 @@ static int rt6_proc_info(char *buffer, char **start, off_t offset, int length,
 	arg.skip = 0;
 	arg.len = 0;
 
+	read_lock_bh(&rt6_lock);
 	fib6_clean_tree(&ip6_routing_table, rt6_info_route, 0, &arg);
+	read_unlock_bh(&rt6_lock);
 
 	*start = buffer;
 	if (offset)
@@ -1837,8 +1957,7 @@ static int rt6_proc_info(char *buffer, char **start, off_t offset, int length,
 
 extern struct rt6_statistics rt6_stats;
 
-static int rt6_proc_stats(char *buffer, char **start, off_t offset, int length,
-			  int dummy)
+static int rt6_proc_stats(char *buffer, char **start, off_t offset, int length)
 {
 	int len;
 
@@ -1859,19 +1978,6 @@ static int rt6_proc_stats(char *buffer, char **start, off_t offset, int length,
 
 	return len;
 }
-
-static struct proc_dir_entry proc_rt6_info = {
-	PROC_NET_RT6, 10, "ipv6_route",
-	S_IFREG | S_IRUGO, 1, 0, 0,
-	0, &proc_net_inode_operations,
-	rt6_proc_info
-};
-static struct proc_dir_entry proc_rt6_stats = {
-	PROC_NET_RT6_STATS, 9, "rt6_stats",
-	S_IFREG | S_IRUGO, 1, 0, 0,
-	0, &proc_net_inode_operations,
-	rt6_proc_stats
-};
 #endif	/* CONFIG_PROC_FS */
 
 #ifdef CONFIG_SYSCTL
@@ -1886,9 +1992,7 @@ int ipv6_sysctl_rtcache_flush(ctl_table *ctl, int write, struct file * filp,
 		proc_dointvec(ctl, write, filp, buffer, lenp);
 		if (flush_delay < 0)
 			flush_delay = 0;
-		start_bh_atomic();
 		fib6_run_gc((unsigned long)flush_delay);
-		end_bh_atomic();
 		return 0;
 	} else
 		return -EINVAL;
@@ -1906,30 +2010,38 @@ ctl_table ipv6_route_table[] = {
          &proc_dointvec},
 	{NET_IPV6_ROUTE_GC_MIN_INTERVAL, "gc_min_interval",
          &ip6_rt_gc_min_interval, sizeof(int), 0644, NULL,
-         &proc_dointvec_jiffies},
+         &proc_dointvec_jiffies, &sysctl_jiffies},
 	{NET_IPV6_ROUTE_GC_TIMEOUT, "gc_timeout",
          &ip6_rt_gc_timeout, sizeof(int), 0644, NULL,
-         &proc_dointvec_jiffies},
+         &proc_dointvec_jiffies, &sysctl_jiffies},
 	{NET_IPV6_ROUTE_GC_INTERVAL, "gc_interval",
          &ip6_rt_gc_interval, sizeof(int), 0644, NULL,
-         &proc_dointvec_jiffies},
+         &proc_dointvec_jiffies, &sysctl_jiffies},
 	{NET_IPV6_ROUTE_GC_ELASTICITY, "gc_elasticity",
          &ip6_rt_gc_elasticity, sizeof(int), 0644, NULL,
-         &proc_dointvec_jiffies},
+         &proc_dointvec_jiffies, &sysctl_jiffies},
+	{NET_IPV6_ROUTE_MTU_EXPIRES, "mtu_expires",
+         &ip6_rt_mtu_expires, sizeof(int), 0644, NULL,
+         &proc_dointvec_jiffies, &sysctl_jiffies},
+	{NET_IPV6_ROUTE_MIN_ADVMSS, "min_adv_mss",
+         &ip6_rt_min_advmss, sizeof(int), 0644, NULL,
+         &proc_dointvec},
 	 {0}
 };
 
 #endif
 
 
-__initfunc(void ip6_route_init(void))
+void __init ip6_route_init(void)
 {
+	ip6_dst_ops.kmem_cachep = kmem_cache_create("ip6_dst_cache",
+						     sizeof(struct rt6_info),
+						     0, SLAB_HWCACHE_ALIGN,
+						     NULL, NULL);
+	fib6_init();
 #ifdef 	CONFIG_PROC_FS
-	proc_net_register(&proc_rt6_info);
-	proc_net_register(&proc_rt6_stats);
-#endif
-#ifdef CONFIG_IPV6_NETLINK
-	netlink_attach(NETLINK_ROUTE6, rt6_msgrcv);
+	proc_net_create("ipv6_route", 0, rt6_proc_info);
+	proc_net_create("rt6_stats", 0, rt6_proc_stats);
 #endif
 }
 
@@ -1937,12 +2049,10 @@ __initfunc(void ip6_route_init(void))
 void ip6_route_cleanup(void)
 {
 #ifdef CONFIG_PROC_FS
-	proc_net_unregister(PROC_NET_RT6);
-	proc_net_unregister(PROC_NET_RT6_STATS);
+	proc_net_remove("ipv6_route");
+	proc_net_remove("rt6_stats");
 #endif
-#ifdef CONFIG_IPV6_NETLINK
-	netlink_detach(NETLINK_ROUTE6);
-#endif
+
 	rt6_ifdown(NULL);
 	fib6_gc_cleanup();
 }

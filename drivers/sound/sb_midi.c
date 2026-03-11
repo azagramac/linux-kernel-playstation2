@@ -11,11 +11,9 @@
  * for more info.
  */
 
-#include <linux/config.h>
-#include "sound_config.h"
+#include <linux/spinlock.h>
 
-#ifdef CONFIG_SBDSP
-#ifdef CONFIG_MIDI
+#include "sound_config.h"
 
 #include "sb.h"
 #undef SB_TEST_IRQ
@@ -40,15 +38,14 @@ static int sb_midi_open(int dev, int mode,
 	if (devc == NULL)
 		return -ENXIO;
 
-	save_flags(flags);
-	cli();
+	spin_lock_irqsave(&devc->lock, flags);
 	if (devc->opened)
 	{
-		restore_flags(flags);
+		spin_unlock_irqrestore(&devc->lock, flags);
 		return -EBUSY;
 	}
 	devc->opened = 1;
-	restore_flags(flags);
+	spin_unlock_irqrestore(&devc->lock, flags);
 
 	devc->irq_mode = IMODE_MIDI;
 	devc->midi_broken = 0;
@@ -78,13 +75,12 @@ static void sb_midi_close(int dev)
 	if (devc == NULL)
 		return;
 
-	save_flags(flags);
-	cli();
+	spin_lock_irqsave(&devc->lock, flags);
 	sb_dsp_reset(devc);
 	devc->intr_active = 0;
 	devc->input_opened = 0;
 	devc->opened = 0;
-	restore_flags(flags);
+	spin_unlock_irqrestore(&devc->lock, flags);
 }
 
 static int sb_midi_out(int dev, unsigned char midi_byte)
@@ -135,14 +131,13 @@ void sb_midi_interrupt(sb_devc * devc)
 	if (devc == NULL)
 		return;
 
-	save_flags(flags);
-	cli();
+	spin_lock_irqsave(&devc->lock, flags);
 
 	data = inb(DSP_READ);
 	if (devc->input_opened)
 		devc->midi_input_intr(devc->my_mididev, data);
 
-	restore_flags(flags);
+	spin_unlock_irqrestore(&devc->lock, flags);
 }
 
 #define MIDI_SYNTH_NAME	"Sound Blaster Midi"
@@ -151,24 +146,19 @@ void sb_midi_interrupt(sb_devc * devc)
 
 static struct midi_operations sb_midi_operations =
 {
-	{
-		"Sound Blaster", 0, 0, SNDCARD_SB
-	},
-	&std_midi_synth,
-	{0},
-	sb_midi_open,
-	sb_midi_close,
-	sb_midi_ioctl,
-	sb_midi_out,
-	sb_midi_start_read,
-	sb_midi_end_read,
-	NULL,
-	NULL,
-	NULL,
-	NULL
+	owner:		THIS_MODULE,
+	info:		{"Sound Blaster", 0, 0, SNDCARD_SB},
+	converter:	&std_midi_synth,
+	in_info:	{0},
+	open:		sb_midi_open,
+	close:		sb_midi_close,
+	ioctl:		sb_midi_ioctl,
+	outputc:	sb_midi_out,
+	start_read:	sb_midi_start_read,
+	end_read:	sb_midi_end_read,
 };
 
-void sb_dsp_midi_init(sb_devc * devc)
+void sb_dsp_midi_init(sb_devc * devc, struct module *owner)
 {
 	int dev;
 
@@ -193,6 +183,9 @@ void sb_dsp_midi_init(sb_devc * devc)
 	memcpy((char *) midi_devs[dev], (char *) &sb_midi_operations,
 	       sizeof(struct midi_operations));
 
+	if (owner)
+			midi_devs[dev]->owner = owner;
+	
 	midi_devs[dev]->devc = devc;
 
 
@@ -210,6 +203,3 @@ void sb_dsp_midi_init(sb_devc * devc)
 	midi_devs[dev]->converter->id = "SBMIDI";
 	sequencer_init();
 }
-
-#endif
-#endif

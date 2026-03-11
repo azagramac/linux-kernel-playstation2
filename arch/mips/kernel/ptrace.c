@@ -1,14 +1,16 @@
-/* $Id: ptrace.c,v 1.12 1999/06/13 16:30:32 ralf Exp $
- *
+/*
  * This file is subject to the terms and conditions of the GNU General Public
  * License.  See the file "COPYING" in the main directory of this archive
  * for more details.
  *
  * Copyright (C) 1992 Ross Biro
  * Copyright (C) Linus Torvalds
- * Copyright (C) 1994, 1995, 1996, 1997, 1998 Ralf Baechle
+ * Copyright (C) 1994, 95, 96, 97, 98, 2000 Ralf Baechle
  * Copyright (C) 1996 David S. Miller
+ * Kevin D. Kissell, kevink@mips.com and Carsten Langgaard, carstenl@mips.com
+ * Copyright (C) 1999 MIPS Technologies, Inc.
  */
+#include <linux/config.h>
 #include <linux/kernel.h>
 #include <linux/sched.h>
 #include <linux/mm.h>
@@ -17,287 +19,34 @@
 #include <linux/smp.h>
 #include <linux/smp_lock.h>
 #include <linux/user.h>
+#include <linux/security.h>
 
-#include <asm/fp.h>
 #include <asm/mipsregs.h>
 #include <asm/pgtable.h>
 #include <asm/page.h>
 #include <asm/system.h>
 #include <asm/uaccess.h>
-#ifdef CONFIG_CONTEXT_R5900
+#include <asm/bootinfo.h>
+#include <asm/cpu.h>
+#ifdef CONFIG_CPU_R5900_CONTEXT
 #include <asm/sys_r5900.h>
 #endif
 
-asmlinkage void (*save_fp)(struct task_struct *);
-
 /*
- * This routine gets a long from any process space by following the page
- * tables. NOTE! You should check that the long isn't on a page boundary,
- * and that it is in the task area before calling this: this routine does
- * no checking.
- */
-static unsigned long get_long(struct task_struct * tsk,
-			      struct vm_area_struct * vma, unsigned long addr)
-{
-	pgd_t *pgdir;
-	pmd_t *pgmiddle;
-	pte_t *pgtable;
-	unsigned long page, retval;
-	int fault;
-
-repeat:
-	pgdir = pgd_offset(vma->vm_mm, addr);
-	if (pgd_none(*pgdir)) {
-		fault = handle_mm_fault(tsk, vma, addr, 0);
-		if (fault > 0)
-			goto repeat;
-		if (fault < 0)
-			force_sig(SIGKILL, tsk);
-		return 0;
-	}
-	if (pgd_bad(*pgdir)) {
-		printk("ptrace: bad page directory %08lx\n", pgd_val(*pgdir));
-		pgd_clear(pgdir);
-		return 0;
-	}
-	pgmiddle = pmd_offset(pgdir, addr);
-	if (pmd_none(*pgmiddle)) {
-		fault = handle_mm_fault(tsk, vma, addr, 0);
-		if (fault > 0)
-			goto repeat;
-		if (fault < 0)
-			force_sig(SIGKILL, tsk);
-		return 0;
-	}
-	if (pmd_bad(*pgmiddle)) {
-		printk("ptrace: bad page middle %08lx\n", pmd_val(*pgmiddle));
-		pmd_clear(pgmiddle);
-		return 0;
-	}
-	pgtable = pte_offset(pgmiddle, addr);
-	if (!pte_present(*pgtable)) {
-		fault = handle_mm_fault(tsk, vma, addr, 0);
-		if (fault > 0)
-			goto repeat;
-		if (fault < 0)
-			force_sig(SIGKILL, tsk);
-		return 0;
-	}
-
-	page = pte_page(*pgtable);
-	/* This is a hack for non-kernel-mapped video buffers and similar */
-	if (MAP_NR(page) >= MAP_NR(high_memory))
-		return 0;
-	page += addr & ~PAGE_MASK;
-	/* We can't use flush_page_to_ram() since we're running in
-	 * another context ...
-	 */
-	flush_cache_all();
-	retval = *(unsigned long *) page;
-	flush_cache_all();	/* VCED avoidance  */
-	return retval;
-}
-
-/*
- * This routine puts a long into any process space by following the page
- * tables. NOTE! You should check that the long isn't on a page boundary,
- * and that it is in the task area before calling this: this routine does
- * no checking.
+ * Called by kernel/ptrace.c when detaching..
  *
- * Now keeps R/W state of page so that a text page stays readonly
- * even if a debugger scribbles breakpoints into it.  -M.U-
+ * Make sure single step bits etc are not set.
  */
-static void put_long(struct task_struct *tsk,
-		     struct vm_area_struct * vma, unsigned long addr,
-	unsigned long data)
+void ptrace_disable(struct task_struct *child)
 {
-	pgd_t *pgdir;
-	pmd_t *pgmiddle;
-	pte_t *pgtable;
-	unsigned long page;
-	int fault;
-
-repeat:
-	pgdir = pgd_offset(vma->vm_mm, addr);
-	if (!pgd_present(*pgdir)) {
-		fault = handle_mm_fault(tsk, vma, addr, 1);
-		if (fault > 0)
-			goto repeat;
-		if (fault < 0)
-			force_sig(SIGKILL, tsk);
-		return;
-	}
-	if (pgd_bad(*pgdir)) {
-		printk("ptrace: bad page directory %08lx\n", pgd_val(*pgdir));
-		pgd_clear(pgdir);
-		return;
-	}
-	pgmiddle = pmd_offset(pgdir, addr);
-	if (pmd_none(*pgmiddle)) {
-		fault = handle_mm_fault(tsk, vma, addr, 1);
-		if (fault > 0)
-			goto repeat;
-		if (fault < 0)
-			force_sig(SIGKILL, tsk);
-		return;
-	}
-	if (pmd_bad(*pgmiddle)) {
-		printk("ptrace: bad page middle %08lx\n", pmd_val(*pgmiddle));
-		pmd_clear(pgmiddle);
-		return;
-	}
-	pgtable = pte_offset(pgmiddle, addr);
-	if (!pte_present(*pgtable)) {
-		fault = handle_mm_fault(tsk, vma, addr, 1);
-		if (fault > 0)
-			goto repeat;
-		if (fault < 0)
-			force_sig(SIGKILL, tsk);
-		return;
-	}
-	page = pte_page(*pgtable);
-	if (!pte_write(*pgtable)) {
-		fault = handle_mm_fault(tsk, vma, addr, 1);
-		if (fault > 0)
-			goto repeat;
-		if (fault < 0)
-			force_sig(SIGKILL, tsk);
-		return;
-	}
-
-	/* This is a hack for non-kernel-mapped video buffers and similar */
-	if (MAP_NR(page) < MAP_NR(high_memory))
-		flush_cache_all();
-	*(unsigned long *) (page + (addr & ~PAGE_MASK)) = data;
-	if (MAP_NR(page) < MAP_NR(high_memory))
-		flush_cache_all();
-	/*
-	 * We're bypassing pagetables, so we have to set the dirty bit
-	 * ourselves this should also re-instate whatever read-only mode
-	 * there was before
-	 */
-	set_pte(pgtable, pte_mkdirty(mk_pte(page, vma->vm_page_prot)));
-	flush_tlb_page(vma, addr);
-}
-
-static struct vm_area_struct * find_extend_vma(struct task_struct * tsk, unsigned long addr)
-{
-	struct vm_area_struct * vma;
-
-	addr &= PAGE_MASK;
-	vma = find_vma(tsk->mm, addr);
-	if (!vma)
-		return NULL;
-	if (vma->vm_start <= addr)
-		return vma;
-	if (!(vma->vm_flags & VM_GROWSDOWN))
-		return NULL;
-	if (vma->vm_end - addr > tsk->rlim[RLIMIT_STACK].rlim_cur)
-		return NULL;
-	vma->vm_offset -= vma->vm_start - addr;
-	vma->vm_start = addr;
-	return vma;
-}
-
-/*
- * This routine checks the page boundaries, and that the offset is
- * within the task area. It then calls get_long() to read a long.
- */
-static int read_long(struct task_struct * tsk, unsigned long addr,
-	unsigned long * result)
-{
-	struct vm_area_struct * vma = find_extend_vma(tsk, addr);
-
-	if (!vma)
-		return -EIO;
-	if ((addr & ~PAGE_MASK) > PAGE_SIZE-sizeof(long)) {
-		unsigned long low,high;
-		struct vm_area_struct * vma_high = vma;
-
-		if (addr + sizeof(long) >= vma->vm_end) {
-			vma_high = vma->vm_next;
-			if (!vma_high || vma_high->vm_start != vma->vm_end)
-				return -EIO;
-		}
-		low = get_long(tsk, vma, addr & ~(sizeof(long)-1));
-		high = get_long(tsk, vma_high, (addr+sizeof(long)) & ~(sizeof(long)-1));
-		switch (addr & (sizeof(long)-1)) {
-			case 1:
-				low >>= 8;
-				low |= high << 24;
-				break;
-			case 2:
-				low >>= 16;
-				low |= high << 16;
-				break;
-			case 3:
-				low >>= 24;
-				low |= high << 8;
-				break;
-		}
-		*result = low;
-	} else
-		*result = get_long(tsk, vma, addr);
-	return 0;
-}
-
-/*
- * This routine checks the page boundaries, and that the offset is
- * within the task area. It then calls put_long() to write a long.
- */
-static int write_long(struct task_struct * tsk, unsigned long addr,
-	unsigned long data)
-{
-	struct vm_area_struct * vma = find_extend_vma(tsk, addr);
-
-	if (!vma)
-		return -EIO;
-	if ((addr & ~PAGE_MASK) > PAGE_SIZE-sizeof(long)) {
-		unsigned long low,high;
-		struct vm_area_struct * vma_high = vma;
-
-		if (addr + sizeof(long) >= vma->vm_end) {
-			vma_high = vma->vm_next;
-			if (!vma_high || vma_high->vm_start != vma->vm_end)
-				return -EIO;
-		}
-		low = get_long(tsk, vma, addr & ~(sizeof(long)-1));
-		high = get_long(tsk, vma_high, (addr+sizeof(long)) & ~(sizeof(long)-1));
-		switch (addr & (sizeof(long)-1)) {
-			case 0: /* shouldn't happen, but safety first */
-				low = data;
-				break;
-			case 1:
-				low &= 0x000000ff;
-				low |= data << 8;
-				high &= ~0xff;
-				high |= data >> 24;
-				break;
-			case 2:
-				low &= 0x0000ffff;
-				low |= data << 16;
-				high &= ~0xffff;
-				high |= data >> 16;
-				break;
-			case 3:
-				low &= 0x00ffffff;
-				low |= data << 24;
-				high &= ~0xffffff;
-				high |= data >> 8;
-				break;
-		}
-		put_long(tsk, vma, addr & ~(sizeof(long)-1),low);
-		put_long(tsk, vma_high, (addr+sizeof(long)) & ~(sizeof(long)-1),high);
-	} else
-		put_long(tsk, vma, addr, data);
-	return 0;
+	/* Nothing to do.. */
 }
 
 asmlinkage int sys_ptrace(long request, long pid, long addr, long data)
 {
 	struct task_struct *child;
-	unsigned int flags;
-	int res;
+	int ret;
+	extern void save_fp(struct task_struct *);
 
 	lock_kernel();
 #if 0
@@ -305,80 +54,53 @@ asmlinkage int sys_ptrace(long request, long pid, long addr, long data)
 	       (int) request, (int) pid, (unsigned long) addr,
 	       (unsigned long) data);
 #endif
-	res = -EPERM;
 	if (request == PTRACE_TRACEME) {
 		/* are we already being traced? */
-		if (current->flags & PF_PTRACED)
+		if (current->ptrace & PT_PTRACED) {
+			ret = -EPERM;
+			goto out;
+		}
+		if ((ret = security_ptrace(current->p_pptr, current)))
 			goto out;
 		/* set the ptrace bit in the process flags. */
-		current->flags |= PF_PTRACED;
-		res = 0;
+		current->ptrace |= PT_PTRACED;
+		ret = 0;
 		goto out;
 	}
-	res = -ESRCH;
+	ret = -ESRCH;
 	read_lock(&tasklist_lock);
 	child = find_task_by_pid(pid);
-	read_unlock(&tasklist_lock);    /* FIXME!!! */
+	if (child)
+		get_task_struct(child);
+	read_unlock(&tasklist_lock);
 	if (!child)
-                goto out;
-        res = -EPERM;
-        if (pid == 1)           /* you may not mess with init */
-                goto out;
+		goto out;
+
+	ret = -EPERM;
+	if (pid == 1)		/* you may not mess with init */
+		goto out_tsk;
+
 	if (request == PTRACE_ATTACH) {
-		if (child == current) {
-			goto out;
-		}
-		if ((!child->dumpable ||
-		    (current->uid != child->euid) ||
-		    (current->uid != child->suid) ||
-		    (current->uid != child->uid) ||
-	 	    (current->gid != child->egid) ||
-		    (current->gid != child->sgid) ||
-	 	    (current->gid != child->gid) ||
-		    (!cap_issubset(child->cap_permitted,
-		                  current->cap_permitted)) ||
-                    (current->gid != child->gid)) && !capable(CAP_SYS_PTRACE)){
-			goto out;
-		}
-		/* the same process cannot be attached many times */
-		if (child->flags & PF_PTRACED)
-			goto out;
-		child->flags |= PF_PTRACED;
-
-		write_lock_irqsave(&tasklist_lock, flags);
-		if (child->p_pptr != current) {
-			REMOVE_LINKS(child);
-			child->p_pptr = current;
-			SET_LINKS(child);
-		}
-		write_unlock_irqrestore(&tasklist_lock, flags);
-
-		send_sig(SIGSTOP, child, 1);
-		res = 0;
-		goto out;
+		ret = ptrace_attach(child);
+		goto out_tsk;
 	}
-	res = -ESRCH;
-	if (!(child->flags & PF_PTRACED))
-		goto out;
-	if (child->state != TASK_STOPPED) {
-		if (request != PTRACE_KILL)
-			goto out;
-	}
-	if (child->p_pptr != current)
-		goto out;
+
+	ret = ptrace_check_attach(child, request == PTRACE_KILL);
+	if (ret < 0)
+		goto out_tsk;
 
 	switch (request) {
 	case PTRACE_PEEKTEXT: /* read word at location addr. */ 
 	case PTRACE_PEEKDATA: {
 		unsigned long tmp;
+		int copied;
 
-		down(&child->mm->mmap_sem);
-		res = read_long(child, addr, &tmp);
-		up(&child->mm->mmap_sem);
-		if (res < 0)
-			goto out;
-		res = put_user(tmp,(unsigned long *) data);
-		goto out;
+		copied = access_process_vm(child, addr, &tmp, sizeof(tmp), 0);
+		ret = -EIO;
+		if (copied != sizeof(tmp))
+			break;
+		ret = put_user(tmp,(unsigned long *) data);
+		break;
 		}
 
 	/* Read the word at location addr in the USER area.  */
@@ -394,30 +116,38 @@ asmlinkage int sys_ptrace(long request, long pid, long addr, long data)
 		case 0 ... 31:
 			tmp = get_gpreg(regs, addr);
 			break;
-		case FPC_CSR:
 		case FPR_BASE ... FPR_BASE + 31:
 			if (child->used_math) {
-				unsigned long long *fregs;
-
-				if (last_task_used_math == child) {
-					set_cp0_status(ST0_CU1, ST0_CU1);
-					save_fp(child);
-					set_cp0_status(ST0_CU1, 0);
-					last_task_used_math = NULL;
-					regs->cp0_status &= ~ST0_CU1;
-				}
-				if (addr==FPC_CSR) {
-				    tmp = child->tss.fpu.hard.control;
-				} else {
-				    fregs = (unsigned long long *)
-					&child->tss.fpu.hard.fp_regs[0];
-				    tmp = (unsigned long)fregs[addr - FPR_BASE];
-				}
-			} else {
-				if (addr==FPC_CSR)
-				    tmp = 0;	/* FPU_DEFAULT */
+			        unsigned long long *fregs
+					= (unsigned long long *)
+					    &child->thread.fpu.hard.fp_regs[0];
+			 	if(!(mips_cpu.options & MIPS_CPU_FPU)) {
+					fregs = (unsigned long long *)
+						child->thread.fpu.soft.regs;
+				} else 
+					if (last_task_used_math == child) {
+						__enable_fpu();
+						save_fp(child);
+						__disable_fpu();
+						last_task_used_math = NULL;
+						regs->cp0_status &= ~ST0_CU1;
+					}
+				/*
+				 * The odd registers are actually the high
+				 * order bits of the values stored in the even
+				 * registers - unless we're using r2k_switch.S.
+				 */
+#if defined(CONFIG_CPU_R3000) || defined(CONFIG_CPU_TX39XX) || defined(CONFIG_CPU_LX45XXX) || defined(CONFIG_CPU_R5900)
+				if (mips_cpu.options & MIPS_CPU_FPU)
+					tmp = *(unsigned long *)(fregs + addr - FPR_BASE);
 				else
-				    tmp = -1;	/* FP not yet used  */
+#endif
+				if (addr & 1)
+					tmp = (unsigned long) (fregs[((addr & ~1) - 32)] >> 32);
+				else
+					tmp = (unsigned long) (fregs[(addr - 32)] & 0xffffffff);
+			} else {
+				tmp = -1;	/* FP not yet used  */
 			}
 			break;
 		case PC:
@@ -430,120 +160,153 @@ asmlinkage int sys_ptrace(long request, long pid, long addr, long data)
 			tmp = regs->cp0_badvaddr;
 			break;
 		case MMHI:
-#ifdef CONFIG_CONTEXT_R5900
-			tmp = *(__u32 *) &(regs->hi);
+#ifdef CONFIG_CPU_R5900_CONTEXT
+			tmp = *(__u32 *)&regs->hi;
 #else
 			tmp = regs->hi;
 #endif
 			break;
 		case MMLO:
-#ifdef CONFIG_CONTEXT_R5900
-			tmp = *(__u32 *) &(regs->lo);
+#ifdef CONFIG_CPU_R5900_CONTEXT
+			tmp = *(__u32 *)&regs->lo;
 #else
 			tmp = regs->lo;
 #endif
 			break;
-		case FPC_EIR:	/* implementation / version register */
-			set_cp0_status(ST0_CU1, ST0_CU1);
-			__asm__ ("cfc1	%0, $0" : "=r" (tmp));
-			set_cp0_status(ST0_CU1, 0);
+		case FPC_CSR:
+			if (!(mips_cpu.options & MIPS_CPU_FPU))
+				tmp = child->thread.fpu.soft.sr;
+			else
+				tmp = child->thread.fpu.hard.control;
 			break;
+		case FPC_EIR: {	/* implementation / version register */
+			unsigned int flags;
+
+			if (!(mips_cpu.options & MIPS_CPU_FPU)) {
+				break;
+			}
+
+			__save_flags(flags);
+			__enable_fpu();
+			__asm__ __volatile__("cfc1\t%0,$0": "=r" (tmp));
+			__restore_flags(flags);
+			break;
+		}
 		default:
 			tmp = 0;
-			res = -EIO;
-			goto out;
+			ret = -EIO;
+			goto out_tsk;
 		}
-		res = put_user(tmp, (unsigned long *) data);
-		goto out;
-	    }
+		ret = put_user(tmp, (unsigned long *) data);
+		break;
+		}
 
 	case PTRACE_POKETEXT: /* write the word at location addr. */
 	case PTRACE_POKEDATA:
-		down(&child->mm->mmap_sem);
-		res = write_long(child,addr,data);
-		if (request == PTRACE_POKETEXT)
-			flush_cache_sigtramp((unsigned long) addr);
-		up(&child->mm->mmap_sem);
-		goto out;
+		ret = 0;
+		if (access_process_vm(child, addr, &data, sizeof(data), 1)
+		    == sizeof(data))
+			break;
+		ret = -EIO;
+		break;
 
 	case PTRACE_POKEUSR: {
-		unsigned long long *fregs;
 		struct pt_regs *regs;
-		res = 0;
-
+		ret = 0;
 		regs = (struct pt_regs *) ((unsigned long) child +
 		       KERNEL_STACK_SIZE - 32 - sizeof(struct pt_regs));
+
 		switch (addr) {
 		case 0 ... 31:
 			set_gpreg(regs, addr, data);
 			break;
-		case FPC_CSR:
-		case FPR_BASE ... FPR_BASE + 31:
+		case FPR_BASE ... FPR_BASE + 31: {
+			unsigned long long *fregs;
+			fregs = (unsigned long long *)&child->thread.fpu.hard.fp_regs[0];
 			if (child->used_math) {
 				if (last_task_used_math == child) {
-					set_cp0_status(ST0_CU1, ST0_CU1);
-					save_fp(child);
-					set_cp0_status(ST0_CU1, 0);
-					last_task_used_math = NULL;
-					regs->cp0_status &= ~ST0_CU1;
+					if(!(mips_cpu.options & MIPS_CPU_FPU)) {
+						fregs = (unsigned long long *)
+						child->thread.fpu.soft.regs;
+					} else {
+						__enable_fpu();
+						save_fp(child);
+						__disable_fpu();
+						last_task_used_math = NULL;
+						regs->cp0_status &= ~ST0_CU1;
+					}
 				}
 			} else {
 				/* FP not yet used  */
-				memset(&child->tss.fpu.hard, ~0,
-				       sizeof(child->tss.fpu.hard));
-				child->tss.fpu.hard.control
-						= 0; /* FPU_DEAFAULT */
-
-				/* Mark to preserve CHILD->TSS.FPU */
-				child->used_math = 1;
+				memset(&child->thread.fpu.hard, ~0,
+				       sizeof(child->thread.fpu.hard));
+				child->thread.fpu.hard.control = 0;
 			}
-			if (addr== FPC_CSR) {
-			    child->tss.fpu.hard.control = data;
+			/*
+			 * The odd registers are actually the high order bits
+			 * of the values stored in the even registers - unless
+			 * we're using r2k_switch.S.
+			 */
+#if defined(CONFIG_CPU_R3000) || defined(CONFIG_CPU_TX39XX) || defined(CONFIG_CPU_LX45XXX) || defined(CONFIG_CPU_R5900)
+			if (mips_cpu.options & MIPS_CPU_FPU)
+				*(unsigned long *)(fregs + addr - FPR_BASE) = data;
+			else
+#endif
+			if (addr & 1) {
+				fregs[(addr & ~1) - FPR_BASE] &= 0xffffffff;
+				fregs[(addr & ~1) - FPR_BASE] |= ((unsigned long long) data) << 32;
 			} else {
-			    fregs = (unsigned long long *)
-				&child->tss.fpu.hard.fp_regs[0];
-			    fregs[addr - FPR_BASE] = (unsigned long long) data;
+				fregs[addr - FPR_BASE] &= ~0xffffffffLL;
+				fregs[addr - FPR_BASE] |= data;
 			}
 			break;
+		}
 		case PC:
 			regs->cp0_epc = data;
 			break;
 		case MMHI:
-#ifdef CONFIG_CONTEXT_R5900
-			*(__u32 *) &(regs->hi) = data;
+#ifdef CONFIG_CPU_R5900_CONTEXT
+			/* sign extend to 64bit */
+			*(__s64 *)&regs->hi = (__s32)data;
 #else
 			regs->hi = data;
 #endif
 			break;
 		case MMLO:
-#ifdef CONFIG_CONTEXT_R5900
-			*(__u32 *) &(regs->lo) = data;
+#ifdef CONFIG_CPU_R5900_CONTEXT
+			/* sign extend to 64bit */
+			*(__s64 *)&regs->lo = (__s32)data;
 #else
 			regs->lo = data;
 #endif
 			break;
+		case FPC_CSR:
+			if (!(mips_cpu.options & MIPS_CPU_FPU)) 
+				child->thread.fpu.soft.sr = data;
+			else
+				child->thread.fpu.hard.control = data;
+			break;
 		default:
 			/* The rest are not allowed. */
-			res = -EIO;
+			ret = -EIO;
 			break;
 		}
-		goto out;
-	    }
+		break;
+		}
 
 	case PTRACE_SYSCALL: /* continue and stop at next (return from) syscall */
 	case PTRACE_CONT: { /* restart after signal. */
-		if ((unsigned long) data > _NSIG) {
-			res = -EIO;
-			goto out;
-		}
+		ret = -EIO;
+		if ((unsigned long) data > _NSIG)
+			break;
 		if (request == PTRACE_SYSCALL)
-			child->flags |= PF_TRACESYS;
+			child->ptrace |= PT_TRACESYS;
 		else
-			child->flags &= ~PF_TRACESYS;
+			child->ptrace &= ~PT_TRACESYS;
 		child->exit_code = data;
 		wake_up_process(child);
-		res = data;
-		goto out;
+		ret = 0;
+		break;
 		}
 
 	/*
@@ -551,45 +314,55 @@ asmlinkage int sys_ptrace(long request, long pid, long addr, long data)
 	 * perhaps it should be put in the status that it wants to 
 	 * exit.
 	 */
-	case PTRACE_KILL: {
-		if (child->state != TASK_ZOMBIE) {
-			child->exit_code = SIGKILL;
-			wake_up_process(child);
-		}
-		res = 0;
-		goto out;
-		}
-
-	case PTRACE_DETACH: { /* detach a process that was attached. */
-		if ((unsigned long) data > _NSIG) {
-			res = -EIO;
-			goto out;
-		}
-		child->flags &= ~(PF_PTRACED|PF_TRACESYS);
-		child->exit_code = data;
-		REMOVE_LINKS(child);
-		child->p_pptr = child->p_opptr;
-		SET_LINKS(child);
+	case PTRACE_KILL:
+		ret = 0;
+		if (child->state == TASK_ZOMBIE)	/* already dead */
+			break;
+		child->exit_code = SIGKILL;
 		wake_up_process(child);
-		res = 0;
-		goto out;
-		}
+		break;
+
+	case PTRACE_DETACH: /* detach a process that was attached. */
+		ret = ptrace_detach(child, data);
+		break;
+
+	case PTRACE_SETOPTIONS:
+		if (data & PTRACE_O_TRACESYSGOOD)
+			child->ptrace |= PT_TRACESYSGOOD;
+		else
+			child->ptrace &= ~PT_TRACESYSGOOD;
+		ret = 0;
+		break;
 
 	default:
-		res = -EIO;
-		goto out;
+		ret = -EIO;
+		break;
 	}
+out_tsk:
+	free_task_struct(child);
 out:
 	unlock_kernel();
-	return res;
+	return ret;
+}
+
+struct pt_regs *get_task_registers(struct task_struct* task)
+{
+	struct pt_regs *regs;
+
+	regs = (struct pt_regs *) ((unsigned long) task +
+	       KERNEL_STACK_SIZE - 32 - sizeof(struct pt_regs));
+	return regs;
 }
 
 asmlinkage void syscall_trace(void)
 {
-	if ((current->flags & (PF_PTRACED|PF_TRACESYS))
-			!= (PF_PTRACED|PF_TRACESYS))
+	if ((current->ptrace & (PT_PTRACED|PT_TRACESYS))
+			!= (PT_PTRACED|PT_TRACESYS))
 		return;
-	current->exit_code = SIGTRAP;
+	/* The 0x80 provides a way for the tracing parent to distinguish
+	   between a syscall stop and SIGTRAP delivery */
+	current->exit_code = SIGTRAP | ((current->ptrace & PT_TRACESYSGOOD)
+	                                ? 0x80 : 0);
 	current->state = TASK_STOPPED;
 	notify_parent(current, SIGCHLD);
 	schedule();
@@ -604,50 +377,46 @@ asmlinkage void syscall_trace(void)
 	}
 }
 
-#ifdef CONFIG_CONTEXT_R5900
+#ifdef CONFIG_CPU_R5900_CONTEXT
 /* Extended version of ptrace() */
 /* This provides functions for PEEK/POKE r5900 registers */
 int sys_r5900_ptrace(long request, long pid, 
 		struct sys_r5900_ptrace *user_param)
 {
 	struct task_struct *child;
-	int res;
+	int ret;
 	struct sys_r5900_ptrace param;
 	r5900_reg_union *valp = &(param.reg);
 	long addr;
-
+	extern void save_fp(struct task_struct *);
 
 	lock_kernel();
-	res = -ESRCH;
+	ret = -ESRCH;
 	read_lock(&tasklist_lock);
 	child = find_task_by_pid(pid);
-	read_unlock(&tasklist_lock);    /* FIXME!!! */
+	if (child)
+		get_task_struct(child);
+	read_unlock(&tasklist_lock);
 	if (!child)
                 goto out;
-        res = -EPERM;
-	if (pid == 1) {		/* you may not mess with init */
-		goto out;
-	}
-	res = -ESRCH;
-	if (!(child->flags & PF_PTRACED))
-		goto out;
-	if (child->state != TASK_STOPPED) {
-		if (request != PTRACE_KILL)
-			goto out;
-	}
-	if (child->p_pptr != current)
-		goto out;
+
+	ret = -EPERM;
+	if (pid == 1)		/* you may not mess with init */
+		goto out_tsk;
+
+	ret = ptrace_check_attach(child, 0);
+	if (ret < 0)
+		goto out_tsk;
 
 	if (copy_from_user(&param, user_param, sizeof(param))) {
-		res = -EFAULT;
-		goto out;
+		ret = -EFAULT;
+		goto out_tsk;
 	}
 	addr = param.addr;
 
 	switch (request) {
 	/* Read the word at location addr in the USER area.  */
-	case SYS_R5900_PTRACE_PEEKU: 
-	    {
+	case SYS_R5900_PTRACE_PEEKU: {
 		struct pt_regs *regs;
 
 		regs = (struct pt_regs *) ((unsigned long) child +
@@ -662,25 +431,23 @@ int sys_r5900_ptrace(long request, long pid,
 		case R5900_FPACC:
 		case FPR_BASE ... FPR_BASE + 31:
 			if (child->used_math) {
-				unsigned long long *fregs;
-
+				unsigned long long *fregs
+					= (unsigned long long *)
+					    &child->thread.fpu.hard.fp_regs[0];
 				if (last_task_used_math == child) {
-					set_cp0_status(ST0_CU1, ST0_CU1);
+					__enable_fpu();
 					save_fp(child);
-					set_cp0_status(ST0_CU1, 0);
+					__disable_fpu();
 					last_task_used_math = NULL;
 					regs->cp0_status &= ~ST0_CU1;
 				}
 
 				if (addr == FPC_CSR) {
-				    valp->ctl = child->tss.fpu.hard.control;
+					valp->ctl = child->thread.fpu.hard.control;
 				} else if (addr == R5900_FPACC) {
-				    valp->ctl = child->tss.fpu.hard.fp_acc;
+					valp->ctl = child->thread.fpu.hard.fp_acc;
 				} else {
-				    fregs = (unsigned long long *)
-				        &child->tss.fpu.hard.fp_regs[0];
-				    valp->fp = 
-				        (unsigned long)fregs[addr - FPR_BASE];
+					valp->fp = *(unsigned long *)(fregs + addr - FPR_BASE);
 				}
 			} else {
 				if (addr == FPC_CSR)
@@ -704,68 +471,68 @@ int sys_r5900_ptrace(long request, long pid,
 		case MMLO:
 			valp->lohi = regs->lo;
 			break;
-		case FPC_EIR:	/* implementation / version register */
-			set_cp0_status(ST0_CU1, ST0_CU1);
-			__asm__ ("cfc1	%0, $0" : "=r" (valp->ctl));
-			set_cp0_status(ST0_CU1, 0);
+		case FPC_EIR: {	/* implementation / version register */
+			unsigned int flags;
+
+			__save_flags(flags);
+			__enable_fpu();
+			__asm__ __volatile__("cfc1\t%0,$0" : "=r" (valp->ctl));
+			__restore_flags(flags);
 			break;
+		}
 		case R5900_SA:
 			valp->ctl = regs->sa;
 			break;
 		default:
 			valp->gp = 0;
-			res = -EIO;
-			goto out;
+			ret = -EIO;
+			goto out_tsk;
 		}
-		res = copy_to_user(user_param, &param, sizeof(param)) ;
-		goto out;
+		ret = copy_to_user(user_param, &param, sizeof(param));
+		break;
+		}
 
-	    }
-
-	case SYS_R5900_PTRACE_POKEU: 
-	    {
-		unsigned long long *fregs;
+	case SYS_R5900_PTRACE_POKEU: {
 		struct pt_regs *regs;
-
-		res = 0;
+		ret = 0;
 		regs = (struct pt_regs *) ((unsigned long) child +
 		       KERNEL_STACK_SIZE - 32 - sizeof(struct pt_regs));
+
 		switch (addr) {
 		case 0 ... 31:
 			regs->regs[addr] = valp->gp;
 			break;
 		case FPC_CSR:
 		case R5900_FPACC:
-		case FPR_BASE ... FPR_BASE + 31:
+		case FPR_BASE ... FPR_BASE + 31: {
+			unsigned long long *fregs;
+			fregs = (unsigned long long *)&child->thread.fpu.hard.fp_regs[0]; 
 			if (child->used_math) {
 				if (last_task_used_math == child) {
-					set_cp0_status(ST0_CU1, ST0_CU1);
+					__enable_fpu();
 					save_fp(child);
-					set_cp0_status(ST0_CU1, 0);
+					__disable_fpu();
 					last_task_used_math = NULL;
 					regs->cp0_status &= ~ST0_CU1;
 				}
 			} else {
 				/* FP not yet used  */
-				memset(&child->tss.fpu.hard, ~0,
-				       sizeof(child->tss.fpu.hard));
-				child->tss.fpu.hard.control
-						= 0; /* FPU_DEAFAULT */
+				memset(&child->thread.fpu.hard, ~0,
+				       sizeof(child->thread.fpu.hard));
+				child->thread.fpu.hard.control = 0;
 
-				/* Mark to preserve CHILD->TSS.FPU */
+				/* Mark to preserve CHILD->THREAD.FPU */
 				child->used_math = 1;
 			}
 			if (addr== FPC_CSR) {
-			    child->tss.fpu.hard.control = valp->ctl;
+				child->thread.fpu.hard.control = valp->ctl;
 			} else if (addr == R5900_FPACC) {
-			    child->tss.fpu.hard.fp_acc = valp->fp;
+				child->thread.fpu.hard.fp_acc = valp->fp;
 			} else {
-			    fregs = (unsigned long long *)
-				&child->tss.fpu.hard.fp_regs[0];
-			    fregs[addr - FPR_BASE] 
-					= (unsigned long long) valp->fp;
+				*(unsigned long *)(fregs + addr - FPR_BASE) = valp->fp;
 			}
 			break;
+		}
 		case PC:
 			regs->cp0_epc = valp->ctl;
 			break;
@@ -780,19 +547,20 @@ int sys_r5900_ptrace(long request, long pid,
 			break;
 		default:
 			/* The rest are not allowed. */
-			res = -EIO;
+			ret = -EIO;
 			break;
 		}
-		goto out;
-		
-	    }
+		break;
+		}
 
 	default:
-		res = -EIO;
-		goto out;
+		ret = -EIO;
+		break;
 	}
+out_tsk:
+	free_task_struct(child);
 out:
 	unlock_kernel();
-	return res;
+	return ret;
 }
-#endif /* CONFIG_CONTEXT_R5900 */
+#endif /* CONFIG_CPU_R5900_CONTEXT */

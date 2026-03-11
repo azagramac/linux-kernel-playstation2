@@ -1,7 +1,7 @@
 /*
  *  smap.h -- PlayStation 2 Ethernet device driver header file
  *
- *	Copyright (C) 2001  Sony Computer Entertainment Inc.
+ *	Copyright (C) 2001, 2002  Sony Computer Entertainment Inc.
  *
  *  This file is subject to the terms and conditions of the GNU General
  *  Public License Version 2. See the file "COPYING" in the main
@@ -11,25 +11,32 @@
 #ifndef	__SMAP_H__
 #define	__SMAP_H__
 
+#include <linux/version.h>
+
 #include <linux/module.h>
 
-#include <linux/version.h>
 #include <linux/kernel.h>
+#include <linux/init.h>
 #include <linux/string.h>
 #include <linux/timer.h>
 #include <linux/errno.h>
 #include <linux/delay.h>
-#include <linux/malloc.h>
+#include <linux/slab.h>
 #include <linux/interrupt.h>
 #include <linux/netdevice.h>
 #include <linux/etherdevice.h>
 #include <linux/skbuff.h>
-
+#include <linux/sched.h>
 #include <linux/types.h>
 
 #include <asm/smplock.h>
+#include <asm/io.h>
+#include <asm/pgtable.h>
+
 #include <asm/ps2/irq.h>
 
+#include <asm/ps2/sifdefs.h>
+#include <asm/ps2/dmarelay.h>
 
 #define	SET		1
 #define	CLEAR		0
@@ -46,7 +53,7 @@
  * SMAP control structure(smap channel)
  */
 struct smap_chan {
-	struct device *net_dev;
+	struct net_device *net_dev;
 	u_int32_t flags;
 	u_int32_t irq;
 	volatile u_int8_t *base;
@@ -56,21 +63,41 @@ struct smap_chan {
 	u_int8_t ppwc;
 	u_int32_t txmode_val;
 	struct net_device_stats net_stats;
-	struct wait_queue *wait_linknego;
-	struct wait_queue *wait_linkvalid;
-	struct wait_queue *wait_chk_linkvalid;
+	wait_queue_head_t wait_linknego;
+	wait_queue_head_t wait_linkvalid;
+	wait_queue_head_t wait_chk_linkvalid;
 	struct task_struct *chk_linkvalid_task;
-	struct semaphore *chk_linkvalid_sem;
+	struct completion *chk_linkvalid_compl;
+	wait_queue_head_t wait_smaprun;
+	struct task_struct *smaprun_task;
+	struct completion *smaprun_compl;
+	struct completion *tx_qpkt_compl;
+#ifdef HAVE_TX_TIMEOUT
+	wait_queue_head_t wait_timeout;
+	struct task_struct *timeout_task;
+	struct completion *timeout_compl;
+#endif /* HAVE_TX_TIMEOUT */
+	spinlock_t spinlock;
+	int txicnt, rxicnt;
 
 	int txfreebufsize;
 	u_int8_t *dtxbuf, *txbuf;
 	u_int16_t txbwp;
 	int txbds, txbdi;
 	int txbdusedcnt;
+	struct sk_buff_head txqueue;
 
 	u_int8_t *drxbuf, *rxbuf;
 	u_int16_t rxbrp;
 	int rxbdi;
+
+	ps2sif_clientdata_t cd_smap_tx, cd_smap_tx_end;
+	ps2sif_clientdata_t cd_smap_rx, cd_smap_rx_end;
+	u_int32_t dma_result			__attribute__((aligned(64)));
+	u_int32_t txdma_ibuf			__attribute__((aligned(64)));
+	u_int32_t rxdma_ibuf			__attribute__((aligned(64)));
+	struct smap_dma_request txdma_request	__attribute__((aligned(64)));
+	struct smap_dma_request rxdma_request	__attribute__((aligned(64)));
 };
 /* flags */
 #define	SMAP_F_OPENED		(1<<0)
@@ -79,19 +106,44 @@ struct smap_chan {
 #define	SMAP_F_CHECK_FORCE100M	(1<<3)
 #define	SMAP_F_CHECK_FORCE10M	(1<<4)
 #define	SMAP_F_INITDONE		(1<<5)
+#define	SMAP_F_SPD_100M		(1<<8)
+#define	SMAP_F_DUP_FULL		(1<<9)
 #define	SMAP_F_TXDNV_DISABLE	(1<<16)
 #define	SMAP_F_RXDNV_DISABLE	(1<<17)
+#define	SMAP_F_DMA_ENABLE	(1<<24)
+#define	SMAP_F_DMA_TX_ENABLE	(1<<25)
+#define	SMAP_F_DMA_RX_ENABLE	(1<<26)
 #define	SMAP_F_PRINT_PKT	(1<<30)
 #define	SMAP_F_PRINT_MSG	(1<<31)
 
 /* ioctl */
-#define	SMAP_IOC_PRTMODE	SIOCDEVPRIVATE
+/*
+ * 16 ioctls(from SIOCDEVPRIVATE to SIOCDEVPRIVATE+15) are deprecated
+ * and will DISAPPEAR in kernel 2.5.  Refer to include/linux/sockios.h.
+ */
+/* for local use - compatible with kernel 2.2 */
+#define	SMAP_IOC_PRTMODE	(SIOCDEVPRIVATE)
 #define	SMAP_IOC_DUMPREG	(SIOCDEVPRIVATE+1)
 #define	SMAP_IOC_DUMPBD		(SIOCDEVPRIVATE+2)
 #define	SMAP_IOC_DUMPFLAG	(SIOCDEVPRIVATE+3)
 #define	SMAP_IOC_DUMPPHYSTAT	(SIOCDEVPRIVATE+4)
 #define	SMAP_IOC_PRINT_MSG	(SIOCDEVPRIVATE+5)
 #define	SMAP_IOC_DUMP_PKT	(SIOCDEVPRIVATE+6)
+#ifndef	SIOCGMIIPHY
+/* for MII ioctl */
+#define	SIOCGMIIPHY		(SIOCDEVPRIVATE+13) /* Read from current PHY */
+#define	SIOCGMIIREG		(SIOCDEVPRIVATE+14) /* Read any PHY register */
+#define	SIOCSMIIREG		(SIOCDEVPRIVATE+15) /* Write any PHY register */
+
+struct mii_ioctl_data {
+	u16		phy_id;
+	u16		reg_num;
+	u16		val_in;
+	u16		val_out;
+};
+#else
+#include <linux/mii.h>
+#endif
 
 /*
  * SMAP
@@ -102,7 +154,8 @@ struct smap_chan {
 #define	SMAP_RXBUFBASE		0x4000
 #define	SMAP_RXBUFSIZE		(16*1024)
 
-#define	SMAP_ALIGN		16
+#define	SMAP_ALIGN		64
+#define	SMAP_BUFSIZE		1536			/* 64*24 == 128*12 */
 #define	SMAP_TXMAXSIZE		(6+6+2+1500)
 #define	SMAP_TXMAXTAILPAD	4
 #define	SMAP_TXMAXPKTSZ_INFIFO	(SMAP_TXMAXSIZE+2)	/* multiple of 4 */
@@ -192,6 +245,7 @@ struct smapbd {
 #define	  PP_OP_EWEN		0	/* 2b'00 */
 #define	  PP_OP_EWDS		0	/* 2b'00 */
 
+#define	SMAP_DMA_MODE			0x24
 #define	SMAP_INTR_STAT			0x28
 #define	SMAP_INTR_CLR			0x128
 #define	SMAP_INTR_ENABLE		0x2A
@@ -209,6 +263,7 @@ struct smapbd {
 #define	SMAP_TXFIFO_CTRL		0x1000
 #define	  TXFIFO_RESET		(1<<0)
 #define	SMAP_TXFIFO_WR_PTR		0x1004
+#define	SMAP_TXFIFO_DMA_SLICE_CNT	0x1008
 #define	SMAP_TXFIFO_FRAME_CNT		0x100C
 #define	SMAP_TXFIFO_FRAME_INC		0x1010
 #define	SMAP_TXFIFO_DATA		0x1100
@@ -216,6 +271,7 @@ struct smapbd {
 #define	SMAP_RXFIFO_CTRL		0x1030
 #define	  RXFIFO_RESET		(1<<0)
 #define	SMAP_RXFIFO_RD_PTR		0x1034
+#define	SMAP_RXFIFO_DMA_SLICE_CNT	0x1038
 #define	SMAP_RXFIFO_FRAME_CNT		0x103C
 #define	SMAP_RXFIFO_FRAME_DEC		0x1040
 #define	SMAP_RXFIFO_DATA		0x1200
@@ -284,6 +340,10 @@ struct smapbd {
 #define	    E3_TXREQ1_MULTI	(1<<13)
 #define	    E3_TXREQ1_DEPEND	(2<<13)
 #define	  E3_JUMBO_ENABLE	(1<<12)
+
+#define	 SMAP_EMAC3_MODE1_DEF	(E3_FDX_ENABLE|E3_IGNORE_SQE|E3_MEDIA_100M| \
+				 E3_RXFIFO_2K|E3_TXFIFO_1K| \
+				 E3_TXREQ0_MULTI|E3_TXREQ1_SINGLE)
 
 #define	SMAP_EMAC3_TxMODE0		(SMAP_EMAC3_BASE + 0x08)
 #define	  E3_TX_GNP_0		(1<<31)	/* get new packet */
@@ -450,6 +510,9 @@ static inline void EMAC3REG_WRITE(struct smap_chan *dev, u_int32_t offset, u_int
 
 #define	DsPHYTER_ANAR		0x04
 #define	DsPHYTER_ANLPAR		0x05
+#define	  PHY_ANAR_100FD	(1<<8)
+#define	  PHY_ANAR_100HD	(1<<7)
+#define	  PHY_ANAR_10FD		(1<<6)
 #define	DsPHYTER_ANLPARNP	0x05
 #define	DsPHYTER_ANER		0x06
 #define	DsPHYTER_ANNPTR		0x07
@@ -473,6 +536,7 @@ static inline void EMAC3REG_WRITE(struct smap_chan *dev, u_int32_t offset, u_int
 #define	  PHY_STS_100M	(0<<1)		/* 100Mbps */
 #define	  PHY_STS_LINK	(1<<0)		/* LINK status */
 #define	DsPHYTER_FCSCR		0x14
+#define	  PHY_FCSCR_THRESHOLD	16
 #define	DsPHYTER_RECR		0x15
 #define	DsPHYTER_PCSR		0x16
 #define	DsPHYTER_PHYCTRL	0x19

@@ -7,38 +7,30 @@
  * Copyright (C) 1998 by Ralf Baechle
  */
 
-#include <linux/autoconf.h>
-
-#ifdef CONFIG_CPU_R5900
-#  if !defined(SYNC_AFTER_MTC0_STR)
-#    define SYNC_AFTER_MTC0_STR	"\n\tsync.p\n\t"
-#  endif
-#else
-#  undef SYNC_AFTER_MTC0_STR
-#  define SYNC_AFTER_MTC0_STR
-#endif
+#include <asm/asm.h>
 
 /*
  * Activate and deactive the floatingpoint accelerator.
  */
 #define enable_cp1()							\
 	__asm__ __volatile__(						\
+		".set\tpush\n\t"					\
 		".set\tnoat\n\t"					\
+		".set\treorder\n\t"					\
 		"mfc0\t$1,$12\n\t"					\
 		"or\t$1,%0\n\t"						\
-		"mtc0\t$1,$12\n\t"					\
-		SYNC_AFTER_MTC0_STR					\
-		".set\tat"						\
+		MTC0_str($1,$12)					\
+		".set\tpop"						\
 		: : "r" (ST0_CU1));
 
 #define disable_cp1()							\
 	__asm__ __volatile__(						\
+		".set\tpush\n\t"					\
 		".set\tnoat\n\t"					\
+		".set\treorder\n\t"					\
 		"mfc0\t$1,$12\n\t"					\
 		"or\t$1,%0\n\t"						\
 		"xor\t$1,%0\n\t"					\
-		"mtc0\t$1,$12\n\t"					\
-		SYNC_AFTER_MTC0_STR					\
-		".set\tat"						\
+		MTC0_str($1,$12)					\
+		".set\tpop"						\
 		: : "r" (ST0_CU1));
-

@@ -14,6 +14,10 @@
 #ifndef _LINUX_CONSOLE_H_
 #define _LINUX_CONSOLE_H_ 1
 
+#include <linux/types.h>
+#include <linux/kdev_t.h>
+#include <linux/spinlock.h>
+
 struct vc_data;
 struct console_font_op;
 
@@ -42,19 +46,20 @@ struct consw {
 	void	(*con_save_screen)(struct vc_data *);
 	u8	(*con_build_attr)(struct vc_data *, u8, u8, u8, u8, u8);
 	void	(*con_invert_region)(struct vc_data *, u16 *, int);
+	u16    *(*con_screen_pos)(struct vc_data *, int);
+	unsigned long (*con_getxy)(struct vc_data *, unsigned long, int *, int *);
 };
 
-extern struct consw *conswitchp;
+extern const struct consw *conswitchp;
 
-extern struct consw dummy_con;		/* dummy console buffer */
-extern struct consw fb_con;		/* frame buffer based console */
-extern struct consw vga_con;		/* VGA text console */
-extern struct consw newport_con;	/* SGI Newport console  */
-extern struct consw compat_con;		/* console wrapper */
-extern struct consw prom_con;		/* SPARC PROM console */
+extern const struct consw dummy_con;	/* dummy console buffer */
+extern const struct consw fb_con;	/* frame buffer based console */
+extern const struct consw vga_con;	/* VGA text console */
+extern const struct consw newport_con;	/* SGI Newport console  */
+extern const struct consw prom_con;	/* SPARC PROM console */
 
-void take_over_console(struct consw *sw, int first, int last, int deflt);
-void give_up_console(struct consw *sw);
+void take_over_console(const struct consw *sw, int first, int last, int deflt);
+void give_up_console(const struct consw *sw);
 
 /* scroll */
 #define SM_UP       (1)
@@ -104,6 +109,10 @@ struct console
 extern void register_console(struct console *);
 extern int unregister_console(struct console *);
 extern struct console *console_drivers;
+extern void acquire_console_sem(void);
+extern void release_console_sem(void);
+extern void console_conditional_schedule(void);
+extern void console_unblank(void);
 
 /* VESA Blanking Levels */
 #define VESA_NO_BLANKING        0

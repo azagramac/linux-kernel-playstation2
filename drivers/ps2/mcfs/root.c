@@ -1,12 +1,12 @@
 /*
  *
- *        Copyright (C) 2000  Sony Computer Entertainment Inc.
+ *        Copyright (C) 2000, 2002  Sony Computer Entertainment Inc.
  *
  * This file is subject to the terms and conditions of the GNU General
  * Public License Version 2. See the file "COPYING" in the main
  * directory of this archive for more details.
  *
- * $Id: root.c,v 1.13 2000/10/12 12:23:57 takemura Exp $
+ * $Id: root.c,v 1.1.2.2 2002/04/17 11:29:40 takemura Exp $
  */
 #include <asm/uaccess.h>
 
@@ -32,8 +32,11 @@ static void ps2mcfs_listener(void *ctxx, int portslot, int oldstate, int newstat
 	DPRINT(DBG_INFO, "card%02x state=%d->%d\n",
 	       portslot, oldstate, newstate);
 
-	if (ps2mcfs_get_root(portslot, &root) < 0)
+	ps2sif_lock(ps2mcfs_lock, "mcfs_listener");
+	if (ps2mcfs_get_root(portslot, &root) < 0) {
+		ps2sif_unlock(ps2mcfs_lock);
 		return;
+	}
 
 	if (root->dirent->inode != NULL) {
 		/* the card is currently mounted */
@@ -55,12 +58,14 @@ static void ps2mcfs_listener(void *ctxx, int portslot, int oldstate, int newstat
 	}
 
 	ps2mcfs_put_root(portslot);
+	ps2sif_unlock(ps2mcfs_lock);
 }
 
 int ps2mcfs_init_root()
 {
 	int i;
 
+	ps2sif_assertlock(ps2mcfs_lock, "mcfs_init_root");
 	for (i = 0; i < ARRAYSIZEOF(roots); i++)
 		roots[i].portslot = PS2MC_INVALIDPORTSLOT;
 
@@ -72,11 +77,12 @@ int ps2mcfs_init_root()
 
 int ps2mcfs_exit_root()
 {
+	ps2sif_assertlock(ps2mcfs_lock, "mcfs_exit_root");
 	ps2mc_del_listener(&listener);
 	return (0);
 }
 
-int
+static int
 ps2mcfs_alloc_root(struct ps2mcfs_root *root, kdev_t dev)
 {
 	int res;
@@ -85,6 +91,7 @@ ps2mcfs_alloc_root(struct ps2mcfs_root *root, kdev_t dev)
 	int portslot = MINOR(dev);
 
 	TRACE("ps2mcfs_alloc_root(port/slot=%02x)\n", portslot);
+	ps2sif_assertlock(ps2mcfs_lock, "mcfs_alloc_root");
 	if ((res = ps2mc_getinfo(portslot, &info)) < 0)
 		return res;
 
@@ -112,17 +119,19 @@ ps2mcfs_setup_fake_root(struct ps2mcfs_root *root)
 	struct inode *inode = de->inode;
 
 	TRACE("ps2mcfs_setup_fake_root(card%02x)\n", de->root->portslot);
+	ps2sif_assertlock(ps2mcfs_lock, "mcfs_setup_fake_root");
 	if (inode) {
 		inode->i_mode = S_IFDIR; /* d--------- */
 		inode->i_mode &= ~((mode_t)root->opts.umask);
 		inode->i_size = 1024; /* 2 entries */
 		inode->i_mtime = inode->i_atime = inode->i_ctime = CURRENT_TIME;
 		inode->i_blksize = inode->i_sb->s_blocksize;
-		inode->i_blocks = (inode->i_size + inode->i_blksize - 1) /
-					inode->i_blksize;
+		inode->i_blocks = ((inode->i_size + inode->i_blksize - 1) >>
+				   inode->i_blkbits);
 		inode->i_uid = root->opts.uid;
 		inode->i_gid = root->opts.gid;
 		inode->i_op = &ps2mcfs_null_inode_operations;
+		inode->i_fop = &ps2mcfs_null_operations;
 	}
 
 	return (0);
@@ -137,8 +146,11 @@ int ps2mcfs_get_root(kdev_t dev, struct ps2mcfs_root **rootp)
 	struct ps2mcfs_root *ent = NULL;
 	extern int * blksize_size[MAX_BLKDEV]; /* linux/blkdev.h */
 
-	if (ps2mc_checkdev(dev) < 0)
-		return (-EINVAL);
+	ps2sif_lock(ps2mcfs_lock, "mcfs_get_root");
+	if (ps2mc_checkdev(dev) < 0) {
+		res = -EINVAL;
+		goto out;
+	}
 
 	portslot = MINOR(dev);
 	TRACE("ps2mcfs_get_root(port/slot=%02x)\n", portslot);
@@ -150,17 +162,22 @@ int ps2mcfs_get_root(kdev_t dev, struct ps2mcfs_root **rootp)
 			if (roots[i].portslot == portslot) {
 				roots[i].refcount++;
 				*rootp = &roots[i];
-				return (0);
+				res = 0;
+				goto out;
 			}
 		}
 	}
 
-	if (ent == NULL)
-		return -EBUSY;	/* no entry available. might not occur. */
+	if (ent == NULL) {
+		res = -EBUSY;	/* no entry available. might not occur. */
+		goto out;
+	}
 
 	*rootp = ent;
-	if ((res = ps2mcfs_alloc_root(ent, dev)) < 0)
-		return (res);
+	if ((res = ps2mcfs_alloc_root(ent, dev)) < 0) {
+		res = res;
+		goto out;
+	}
 	ent->refcount++;
 
 	blocksize = BLOCK_SIZE;
@@ -174,24 +191,30 @@ int ps2mcfs_get_root(kdev_t dev, struct ps2mcfs_root **rootp)
 	ent->block_shift = 0;
 	while ((1 << ent->block_shift) < blocksize / 512)
 	     ent->block_shift++;
+	res = 0;
+ out:
+	ps2sif_unlock(ps2mcfs_lock);
 
-	return (0);
+	return (res);
 }
 
 int ps2mcfs_put_root(int portslot)
 {
-	int i;
+	int i, res;
 
+	ps2sif_lock(ps2mcfs_lock, "mcfs_get_root");
+	res = 0;
 	for (i = 0; i < ARRAYSIZEOF(roots); i++) {
 		if (roots[i].portslot == portslot) {
 			if (--roots[i].refcount <= 0) {
 				ps2mcfs_unref_dirent(roots[i].dirent);
 				roots[i].portslot = PS2MC_INVALIDPORTSLOT;
-				return (1);
+				res = 1;
 			}
 			break;
 		}
 	}
+	ps2sif_unlock(ps2mcfs_lock);
 
-	return (0);
+	return (res);
 }

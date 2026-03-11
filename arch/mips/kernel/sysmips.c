@@ -1,14 +1,12 @@
 /*
- * MIPS specific syscalls
- *
  * This file is subject to the terms and conditions of the GNU General Public
  * License.  See the file "COPYING" in the main directory of this archive
  * for more details.
  *
- * Copyright (C) 1995, 1996, 1997 by Ralf Baechle
- *
- * $Id: sysmips.c,v 1.6 1998/08/25 09:14:42 ralf Exp $
+ * Copyright (C) 1995, 1996, 1997, 2000, 2001 by Ralf Baechle
+ * Copyright (C) 2001 MIPS Technologies, Inc.
  */
+#include <linux/config.h>
 #include <linux/errno.h>
 #include <linux/linkage.h>
 #include <linux/mm.h>
@@ -19,12 +17,14 @@
 #include <linux/utsname.h>
 
 #include <asm/cachectl.h>
-#include <asm/pgtable.h>
+#include <asm/pgalloc.h>
 #include <asm/sysmips.h>
 #include <asm/uaccess.h>
 #ifdef CONFIG_CPU_R5900
 #include <asm/sys_r5900.h>
 #endif
+
+extern asmlinkage void syscall_trace(void);
 
 /*
  * How long a hostname can we get from user space?
@@ -50,114 +50,63 @@ get_max_hostname(unsigned long address)
 }
 
 asmlinkage int
-sys_sysmips(int cmd, int arg1, int arg2, int arg3)
+_sys_sysmips(int cmd, int arg1, int arg2, int arg3)
 {
-	int	*p;
 	char	*name;
-	int	flags, tmp, len, retval;
+	int	tmp, len, retval;
 
-	lock_kernel();
-	switch(cmd)
-	{
-	case SETNAME:
-		retval = -EPERM;
+	switch(cmd) {
+	case SETNAME: {
+		char nodename[__NEW_UTS_LEN + 1];
+
 		if (!capable(CAP_SYS_ADMIN))
-			goto out;
+			return -EPERM;
 
 		name = (char *) arg1;
-		len = strlen_user(name);
 
-		retval = len;
-		if (len < 0)
-			goto out;
+		len = strncpy_from_user(nodename, name, sizeof(nodename));
+		if (len < 0) 
+			return -EFAULT;
 
-		retval = -EINVAL;
-		if (len == 0 || len > __NEW_UTS_LEN)
-			goto out;
-
-		copy_from_user(system_utsname.nodename, name, len);
-		system_utsname.nodename[len] = '\0';
-		retval = 0;
-		goto out;
-
-	case MIPS_ATOMIC_SET:
-	/* This is page-faults safe */
-	{ 
-		static volatile int lock = 0;
-		static struct wait_queue *wq = NULL;
-
-		struct wait_queue wait = { current, NULL };
-		int retry = 0;
-
-		p = (int *) arg1;
-		current->state = TASK_INTERRUPTIBLE;
-		add_wait_queue(&wq, &wait);
-		while (lock) {
-			if (retry > 20) break;
-			retry ++;
-
-			if (signal_pending(current)) {
-				remove_wait_queue(&wq, &wait);
-				current->state = TASK_RUNNING;
-				retval =   -EINTR;
-				goto out;
-			}
-			schedule();
-			current->state = TASK_INTERRUPTIBLE;
-		}
-		remove_wait_queue (&wq, &wait);
-		current->state = TASK_RUNNING;
-
-		if (lock) {
-			retval = -EAGAIN;
-			goto out;
-		}
-		lock ++;
-
-		retval = verify_area(VERIFY_WRITE, p, sizeof(*p));
-		if (retval) {
-			goto out_atomic_set;
-		}
-
-		/* swap *p and arg2, this cause possibly page faults */
-		if (__get_user(retval, p)) {
-			retval = -EFAULT;
-			goto out_atomic_set;
-		}
-		__put_user(arg2, p);
-
-	out_atomic_set:
-		lock --;
-		wake_up_interruptible(&wq);
-		goto out;
+		down_write(&uts_sem);
+		strncpy(system_utsname.nodename, name, len);
+		up_write(&uts_sem);
+		system_utsname.nodename[len] = '\0'; 
+		return 0;
 	}
 
+	case MIPS_ATOMIC_SET:
+		printk(KERN_CRIT "How did I get here?\n");
+		retval = -EINVAL;
+		goto out;
+
 	case MIPS_FIXADE:
-		tmp = current->tss.mflags & ~3;
-		current->tss.mflags = tmp | (arg1 & 3);
+		tmp = current->thread.mflags & ~3;
+		current->thread.mflags = tmp | (arg1 & 3);
 		retval = 0;
 		goto out;
 
 	case FLUSH_CACHE:
-		flush_cache_all();
+		__flush_cache_all();
 		retval = 0;
 		goto out;
 
 	case MIPS_RDNVRAM:
 		retval = -EIO;
 		goto out;
+
 #ifdef CONFIG_CPU_R5900
 	case MIPS_SYS_R5900:
 		retval = mips_sys_r5900(arg1, arg2, arg3);
 		goto out;
 #endif
+
 	default:
 		retval = -EINVAL;
 		goto out;
 	}
 
 out:
-	unlock_kernel();
 	return retval;
 }
 
@@ -170,3 +119,9 @@ sys_cachectl(char *addr, int nbytes, int op)
 	return -ENOSYS;
 }
 
+asmlinkage int sys_pause(void)
+{
+	current->state = TASK_INTERRUPTIBLE;
+	schedule();
+	return -ERESTARTNOHAND;
+}

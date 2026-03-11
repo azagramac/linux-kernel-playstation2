@@ -77,9 +77,7 @@
 
  **************************************************************************/
 
-#ifdef MODULE
 #include <linux/module.h>
-#endif
 
 #include <linux/sched.h>
 #include <linux/blk.h>
@@ -89,20 +87,15 @@
 #include <linux/proc_fs.h>
 #include <linux/delay.h>
 #include <linux/mca.h>
+#include <linux/spinlock.h>
 #include <asm/io.h>
 #include <asm/system.h>
-#include <asm/spinlock.h>
 
 #include "scsi.h"
 #include "hosts.h"
 #include "fd_mcs.h"
 
 #define DRIVER_VERSION "v0.2 by ZP Gu<zpg@castle.net>"
-
-struct proc_dir_entry proc_scsi_fd_mcs = {
-  PROC_SCSI_FD_MCS, 6, "fd_mcs",
-  S_IFDIR | S_IRUGO | S_IXUGO, 2
-};
   
 /* START OF USER DEFINABLE OPTIONS */
 
@@ -1470,9 +1463,7 @@ int fd_mcs_biosparam( Scsi_Disk *disk, kdev_t dev, int *info_array )
   return 0;
 }
 
-#ifdef MODULE
 /* Eventually this will go into an include file, but this will be later */
-Scsi_Host_Template driver_template = FD_MCS;
+static Scsi_Host_Template driver_template = FD_MCS;
 
 #include "scsi_module.c"
-#endif

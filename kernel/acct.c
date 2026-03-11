@@ -36,8 +36,11 @@
  *  but this one obviously doesn't introduce deadlocks. Later. BTW, found
  *  one race (and leak) in BSD implementation.
  *  OK, that's better. ANOTHER race and leak in BSD variant. There always
- *  is one more bug... TODO: move filp_open into open.c and make
- *  parameters sysctl-controllable. 10/11/98, AV.
+ *  is one more bug... 10/11/98, AV.
+ *
+ *	Oh, fsck... Oopsable SMP race in do_process_acct() - we must hold
+ * ->mmap_sem to walk the vma list of current->mm. Nasty, since it leaks
+ * a struct file opened for write. Fixed. 2/6/2000, AV.
  */
 
 #include <linux/config.h>
@@ -46,9 +49,12 @@
 
 #ifdef CONFIG_BSD_PROCESS_ACCT
 #include <linux/mm.h>
+#include <linux/slab.h>
 #include <linux/acct.h>
 #include <linux/smp_lock.h>
 #include <linux/file.h>
+#include <linux/tty.h>
+#include <linux/security.h>
 
 #include <asm/uaccess.h>
 
@@ -67,18 +73,17 @@ int acct_parm[3] = {4, 2, 30};
 /*
  * External references and all of the globals.
  */
-void acct_timeout(unsigned long);
 
-static volatile int acct_active = 0;
-static volatile int acct_needcheck = 0;
-static struct file *acct_file = NULL;
-static struct timer_list acct_timer = { NULL, NULL, 0, 0, acct_timeout };
-static int do_acct_process(long, struct file *);
+static volatile int acct_active;
+static volatile int acct_needcheck;
+static struct file *acct_file;
+static struct timer_list acct_timer;
+static void do_acct_process(long, struct file *);
 
 /*
  * Called whenever the timer says to check the free space.
  */
-void acct_timeout(unsigned long unused)
+static void acct_timeout(unsigned long unused)
 {
 	acct_needcheck = 1;
 }
@@ -88,24 +93,19 @@ void acct_timeout(unsigned long unused)
  */
 static int check_free_space(struct file *file)
 {
-	mm_segment_t fs;
 	struct statfs sbuf;
-	struct super_block *sb;
-	int res = acct_active;
+	int res;
 	int act;
 
+	lock_kernel();
+	res = acct_active;
 	if (!file || !acct_needcheck)
-		return res;
+		goto out;
+	unlock_kernel();
 
-	sb = file->f_dentry->d_inode->i_sb;
-	if (!sb->s_op || !sb->s_op->statfs)
-		return res;
-
-	fs = get_fs();
-	set_fs(KERNEL_DS);
 	/* May block */
-	sb->s_op->statfs(sb, &sbuf, sizeof(struct statfs));
-	set_fs(fs);
+	if (vfs_statfs(file->f_dentry->d_inode->i_sb, &sbuf))
+		return res;
 
 	if (sbuf.f_bavail <= SUSPEND * sbuf.f_blocks / 100)
 		act = -1;
@@ -118,8 +118,12 @@ static int check_free_space(struct file *file)
 	 * If some joker switched acct_file under us we'ld better be
 	 * silent and _not_ touch anything.
 	 */
-	if (file != acct_file)
-		return act ? (act>0) : res;
+	lock_kernel();
+	if (file != acct_file) {
+		if (act)
+			res = act>0;
+		goto out;
+	}
 
 	if (acct_active) {
 		if (act < 0) {
@@ -137,7 +141,10 @@ static int check_free_space(struct file *file)
 	acct_needcheck = 0;
 	acct_timer.expires = jiffies + ACCT_TIMEOUT*HZ;
 	add_timer(&acct_timer);
-	return acct_active;
+	res = acct_active;
+out:
+	unlock_kernel();
+	return res;
 }
 
 /*
@@ -146,15 +153,14 @@ static int check_free_space(struct file *file)
  *  should be written. If the filename is NULL, accounting will be
  *  shutdown.
  */
-asmlinkage int sys_acct(const char *name)
+asmlinkage long sys_acct(const char *name)
 {
 	struct file *file = NULL, *old_acct = NULL;
 	char *tmp;
-	int error = -EPERM;
+	int error;
 
-	lock_kernel();
 	if (!capable(CAP_SYS_PACCT))
-		goto out;
+		return -EPERM;
 
 	if (name) {
 		tmp = getname(name);
@@ -177,7 +183,11 @@ asmlinkage int sys_acct(const char *name)
 			goto out_err;
 	}
 
+	if ((error = security_acct(file)))
+		goto out_err;
+
 	error = 0;
+	lock_kernel();
 	if (acct_file) {
 		old_acct = acct_file;
 		del_timer(&acct_timer);
@@ -189,25 +199,31 @@ asmlinkage int sys_acct(const char *name)
 		acct_file = file;
 		acct_needcheck = 0;
 		acct_active = 1;
+		/* It's been deleted if it was used before so this is safe */
+		init_timer(&acct_timer);
+		acct_timer.function = acct_timeout;
 		acct_timer.expires = jiffies + ACCT_TIMEOUT*HZ;
 		add_timer(&acct_timer);
 	}
+	unlock_kernel();
 	if (old_acct) {
 		do_acct_process(0,old_acct);
-		fput(old_acct);
+		filp_close(old_acct, NULL);
 	}
 out:
-	unlock_kernel();
 	return error;
 out_err:
-	fput(file);
+	if (file)
+		filp_close(file, NULL);
 	goto out;
 }
 
 void acct_auto_close(kdev_t dev)
 {
+	lock_kernel();
 	if (acct_file && acct_file->f_dentry->d_inode->i_dev == dev)
-		sys_acct((char *)NULL);
+		sys_acct(NULL);
+	unlock_kernel();
 }
 
 /*
@@ -257,30 +273,22 @@ static comp_t encode_comp_t(unsigned long value)
  *  into the accounting file. This function should only be called from
  *  do_exit().
  */
-#define KSTK_EIP(stack) (((unsigned long *)(stack))[1019])
-#define KSTK_ESP(stack) (((unsigned long *)(stack))[1022])
 
 /*
- *  do_acct_process does all actual work.
+ *  do_acct_process does all actual work. Caller holds the reference to file.
  */
-static int do_acct_process(long exitcode, struct file *file)
+static void do_acct_process(long exitcode, struct file *file)
 {
 	struct acct ac;
 	mm_segment_t fs;
 	unsigned long vsize;
-	struct inode *inode;
 
 	/*
 	 * First check to see if there is enough free_space to continue
 	 * the process accounting system.
 	 */
-	if (!file)
-		return 0;
-	file->f_count++;
-	if (!check_free_space(file)) {
-		fput(file);
-		return 0;
-	}
+	if (!check_free_space(file))
+		return;
 
 	/*
 	 * Fill the accounting struct with the needed info as recorded
@@ -311,11 +319,14 @@ static int do_acct_process(long exitcode, struct file *file)
 
 	vsize = 0;
 	if (current->mm) {
-		struct vm_area_struct *vma = current->mm->mmap;
+		struct vm_area_struct *vma;
+		down_read(&current->mm->mmap_sem);
+		vma = current->mm->mmap;
 		while (vma) {
 			vsize += vma->vm_end - vma->vm_start;
 			vma = vma->vm_next;
 		}
+		up_read(&current->mm->mmap_sem);
 	}
 	vsize = vsize / 1024;
 	ac.ac_mem = encode_comp_t(vsize);
@@ -332,14 +343,9 @@ static int do_acct_process(long exitcode, struct file *file)
          */
 	fs = get_fs();
 	set_fs(KERNEL_DS);
-	inode = file->f_dentry->d_inode;
-	down(&inode->i_sem);
 	file->f_op->write(file, (char *)&ac,
 			       sizeof(struct acct), &file->f_pos);
-	up(&inode->i_sem);
 	set_fs(fs);
-	fput(file);
-	return 0;
 }
 
 /*
@@ -347,7 +353,17 @@ static int do_acct_process(long exitcode, struct file *file)
  */
 int acct_process(long exitcode)
 {
-	return do_acct_process(exitcode, acct_file);
+	struct file *file = NULL;
+	lock_kernel();
+	if (acct_file) {
+		file = acct_file;
+		get_file(file);
+		unlock_kernel();
+		do_acct_process(exitcode, acct_file);
+		fput(file);
+	} else
+		unlock_kernel();
+	return 0;
 }
 
 #else
@@ -356,7 +372,7 @@ int acct_process(long exitcode)
  * into the kernel.
  */
 
-asmlinkage int sys_acct(const char * filename)
+asmlinkage long sys_acct(const char * filename)
 {
 	return -ENOSYS;
 }

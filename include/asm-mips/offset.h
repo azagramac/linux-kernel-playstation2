@@ -38,6 +38,7 @@
 #define PT_R31    528
 #define PT_LO     544
 #define PT_HI     560
+#define PT_SA     576
 #define PT_EPC    580
 #define PT_BVADDR 584
 #define PT_STATUS 588
@@ -46,56 +47,58 @@
 
 /* MIPS task_struct offsets. */
 #define TASK_STATE         0
-#define TASK_FLAGS         4
+#define TASK_FLAGS         100
 #define TASK_SIGPENDING    8
 #define TASK_NEED_RESCHED  20
-#define TASK_COUNTER       24
-#define TASK_PRIORITY      28
-#define TASK_MM            1080
+#define TASK_PTRACE        24
+#define TASK_COUNTER       32
+#define TASK_NICE          36
+#define TASK_MM            44
+#define TASK_PID           128
+#define TASK_STRUCT_SIZE   1064
 
 /* MIPS specific thread_struct offsets. */
-#define THREAD_REG16   576
-#define THREAD_REG17   592
-#define THREAD_REG18   608
-#define THREAD_REG19   624
+#define THREAD_REG16   624
+#define THREAD_REG17   628
+#define THREAD_REG18   632
+#define THREAD_REG19   636
 #define THREAD_REG20   640
-#define THREAD_REG21   656
-#define THREAD_REG22   672
-#define THREAD_REG23   688
-#define THREAD_REG29   704
-#define THREAD_REG30   720
-#define THREAD_REG31   736
-#define THREAD_STATUS  752
-#define THREAD_FPU     760
-#define THREAD_BVADDR  1024
-#define THREAD_BUADDR  1028
-#define THREAD_ECODE   1032
-#define THREAD_TRAPNO  1036
-#define THREAD_PGDIR   1040
-#define THREAD_MFLAGS  1044
-#define THREAD_CURDS   1048
-#define THREAD_TRAMP   1052
-#define THREAD_OLDCTX  1056
+#define THREAD_REG21   644
+#define THREAD_REG22   648
+#define THREAD_REG23   652
+#define THREAD_REG29   656
+#define THREAD_REG30   660
+#define THREAD_REG31   664
+#define THREAD_STATUS  668
+#define THREAD_FPU     672
+#define THREAD_FPU_ACC 932
+#define THREAD_BVADDR  936
+#define THREAD_BUADDR  940
+#define THREAD_ECODE   944
+#define THREAD_TRAPNO  948
+#define THREAD_MFLAGS  952
+#define THREAD_CURDS   956
+#define THREAD_TRAMP   960
+#define THREAD_OLDCTX  964
 
 /* Linux mm_struct offsets. */
-#define MM_COUNT      16
+#define MM_USERS      16
 #define MM_PGD        12
-#define MM_CONTEXT    36
+#define MM_CONTEXT    128
 
 /* Linux sigcontext offsets. */
-#define SC_REGMASK    0
-#define SC_STATUS     4
-#define SC_PC         8
 #define SC_REGS       16
 #define SC_FPREGS     528
+#define SC_MDHI       816
+#define SC_MDLO       832
+#define SC_SA         848
+#define SC_FP_ACC     852
+#define SC_PC         8
+#define SC_STATUS     4
 #define SC_OWNEDFP    784
 #define SC_FPC_CSR    788
 #define SC_FPC_EIR    792
-#define SC_SSFLAGS    796
-#define SC_MDHI       800
-#define SC_MDLO       816
-#define SC_CAUSE      840
-#define SC_BADVADDR   844
-#define SC_SIGSET     848
+#define SC_CAUSE      856
+#define SC_BADVADDR   860
 
 #endif /* !(_MIPS_OFFSET_H) */

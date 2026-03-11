@@ -1,12 +1,12 @@
 /*
  *
- *        Copyright (C) 2000, 2001  Sony Computer Entertainment Inc.
+ *        Copyright (C) 2000-2002  Sony Computer Entertainment Inc.
  *
  * This file is subject to the terms and conditions of the GNU General
  * Public License Version 2. See the file "COPYING" in the main
  * directory of this archive for more details.
  *
- * $Id: dir.c,v 1.13 2001/03/26 08:33:37 shin Exp $
+ * $Id: dir.c,v 1.1.2.2 2002/04/17 11:29:40 takemura Exp $
  */
 #include <asm/uaccess.h>
 
@@ -23,55 +23,30 @@
 #define ARRAYSIZEOF(a)	(sizeof(a)/sizeof(*(a)))
 
 static int ps2mcfs_dir_readdir(struct file *, void *, filldir_t);
-static int ps2mcfs_dir_lookup(struct inode *, struct dentry *);
+static struct dentry * ps2mcfs_dir_lookup(struct inode *, struct dentry *);
 static int ps2mcfs_dir_mkdir(struct inode *, struct dentry *, int);
 static int ps2mcfs_dir_delete(struct inode *, struct dentry *);
 static int ps2mcfs_dir_create(struct inode *, struct dentry *, int);
 static int ps2mcfs_dir_rename(struct inode *, struct dentry *,
 			      struct inode *, struct dentry *);
-static int ps2mcfs_dentry_revalidate(struct dentry *);
+static int ps2mcfs_dentry_revalidate(struct dentry *, int);
 
-static struct file_operations ps2mcfs_dir_operations = {
-	NULL,			/* lseek - default */
-	NULL,			/* read - bad */
-	NULL,			/* write - bad */
-	ps2mcfs_dir_readdir,	/* readdir */
-	NULL,			/* poll - default */
-	NULL,			/* ioctl - default */
-	NULL,			/* mmap */
-	NULL,			/* no special open code */
-	NULL,			/* flush */
-	NULL,			/* no special release code */
-	NULL			/* can't fsync */
+struct file_operations ps2mcfs_dir_operations = {
+	readdir:	ps2mcfs_dir_readdir,
 };
 
 struct inode_operations ps2mcfs_dir_inode_operations = {
-	&ps2mcfs_dir_operations,	/* root directory file-ops */
-	ps2mcfs_dir_create,	/* create */
-	ps2mcfs_dir_lookup,	/* lookup */
-	NULL,			/* link */
-	ps2mcfs_dir_delete,	/* unlink */
-	NULL,			/* symlink */
-	ps2mcfs_dir_mkdir,	/* mkdir */
-	ps2mcfs_dir_delete,	/* rmdir */
-	NULL,			/* mknod */
-	ps2mcfs_dir_rename,	/* rename */
-	NULL,			/* readlink */
-	NULL,			/* follow_link */
-	NULL,			/* readpage */
-	NULL,			/* writepage */
-	NULL,			/* bmap */
-	NULL,			/* truncate */
-	NULL			/* permission */
+	create:			ps2mcfs_dir_create,
+	lookup:			ps2mcfs_dir_lookup,
+	unlink:			ps2mcfs_dir_delete,
+	mkdir:			ps2mcfs_dir_mkdir,
+	rmdir:			ps2mcfs_dir_delete,
+	rename:			ps2mcfs_dir_rename,
+	setattr:		ps2mcfs_setattr,
 };
 
 struct dentry_operations ps2mcfs_dentry_operations = {
-	ps2mcfs_dentry_revalidate,	/* d_validate*/
-	NULL,			/* d_hash */
-	NULL,			/* d_compare */
-	NULL,			/* d_delete */
-	NULL,			/* d_release */
-	NULL			/* d_iput */
+	d_revalidate:	ps2mcfs_dentry_revalidate,
 };
 
 static int
@@ -80,6 +55,7 @@ ps2mcfs_fullpath(struct inode *dir, struct dentry *dentry, char *path)
 	int res;
 	const char *parentpath;
 	struct ps2mcfs_dirent *parent = dir->u.generic_ip;
+	char buf[PS2MC_NAME_MAX + 1];
 
 	if (dentry->d_name.len > PS2MC_NAME_MAX)
 		return -ENAMETOOLONG;
@@ -92,10 +68,9 @@ ps2mcfs_fullpath(struct inode *dir, struct dentry *dentry, char *path)
 		goto out;
 	}
 
+	ps2mc_terminate_name(buf, dentry->d_name.name, dentry->d_name.len);
 	sprintf(path, "%s%s%s", parentpath,
-		parentpath[1] != '\0' ? "/" : "",
-		ps2mcfs_terminate_name(dentry->d_name.name,
-				       dentry->d_name.len));
+		parentpath[1] != '\0' ? "/" : "", buf);
 	res = 0;
 
  out:
@@ -137,6 +112,7 @@ ps2mcfs_newentry(struct inode *dir, struct dentry *dentry, const char *path, str
 	struct ps2mcfs_dirent *newent;
 	struct ps2mc_dirent buf;
 
+	ps2sif_assertlock(ps2mcfs_lock, "mcfs_init_dirent");
 	TRACE("ps2mcfs_newentry(dir=%p, dentry=%p): %s\n", dir, dentry, path);
 
 	res = ps2mc_getdir(parent->root->portslot, path, &buf);
@@ -170,8 +146,12 @@ ps2mcfs_dir_create(struct inode *dir, struct dentry *dentry, int mode)
 	struct inode *inode;
 	struct ps2mc_dirent mcdirent;
 
+	res = ps2sif_lock_interruptible(ps2mcfs_lock, "mcfs_dir_create");
+	if (res < 0)
+		return (res);
+
 	if ((res = ps2mcfs_fullpath(dir, dentry, path)) < 0)
-		return res;
+		goto out;
 
 	TRACE("ps2mcfs_dir_create(%s)\n", path);
 
@@ -179,11 +159,11 @@ ps2mcfs_dir_create(struct inode *dir, struct dentry *dentry, int mode)
 	res = ps2mc_setdir(de->root->portslot, path,
 			   PS2MC_SETDIR_MODE, &mcdirent);
 	if (res < 0)
-		return res;
+		goto out;
 
 	res = ps2mcfs_newentry(dir, dentry, path, &inode, 1);
 	if (res < 0)
-		return (res);
+		goto out;
 
 	/*
 	 * XXX, You can't create real body of the file
@@ -193,7 +173,7 @@ ps2mcfs_dir_create(struct inode *dir, struct dentry *dentry, int mode)
 	if (res < 0) {
 		inode->i_nlink = 0;
 		ps2mcfs_free_dirent(inode->u.generic_ip);
-		return (res);
+		goto out;
 	}
 	ps2mcfs_update_inode(inode);
 
@@ -201,10 +181,11 @@ ps2mcfs_dir_create(struct inode *dir, struct dentry *dentry, int mode)
 	d_instantiate(dentry, inode);
 
 	/* update directory size */
-	if ((res = ps2mcfs_update_inode(dir)) < 0)
-		return (res);
+	res = ps2mcfs_update_inode(dir);
+ out:
+	ps2sif_unlock_interruptible(ps2mcfs_lock);
 
-	return (0);
+	return (res);
 }
 
 static int
@@ -213,51 +194,70 @@ ps2mcfs_dir_rename(struct inode *old_dir, struct dentry *old_dentry,
 {
 	int res;
 	char path[PS2MC_PATH_MAX + 1];
-	char name[PS2MC_PATH_MAX + 1];
+	char name[PS2MC_NAME_MAX + 1];
 	struct ps2mcfs_dirent *parent = old_dir->u.generic_ip;
+	struct ps2mcfs_dirent *dirent;
+
+	res = ps2sif_lock_interruptible(ps2mcfs_lock, "mcfs_dir_rename");
+	if (res < 0)
+		return (res);
 
 	if ((res = ps2mcfs_fullpath(old_dir, old_dentry, path)) < 0)
-		return res;
+		goto out;
 
-	strcpy(name, ps2mcfs_terminate_name(new_dentry->d_name.name,
-					    new_dentry->d_name.len));
+	ps2mc_terminate_name(name, new_dentry->d_name.name,
+			     new_dentry->d_name.len);
 #ifdef PS2MCFS_DEBUG
-	{
-		char path2[PS2MC_PATH_MAX + 1];
-		if ((res = ps2mcfs_fullpath(new_dir, new_dentry, path2)) < 0)
-			return res;
-		TRACE("dir rename('%s'(%p)->'%s'(%p))\n",
-		      path, old_dentry->d_inode, 
-		      path2, new_dentry->d_inode);
-	}
+	DPRINT(DBG_TRACE, "dir rename('%s'(%p)->'%s'(%p))\n",
+	       path, old_dentry->d_inode, name, new_dentry->d_inode);
 #endif
 
-	if (old_dir != new_dir)
-		return -EPERM;
+	if (old_dir != new_dir) {
+		res = -EPERM;
+		goto out;
+	}
+	if (PS2MC_NAME_MAX < new_dentry->d_name.len) {
+		res = -ENAMETOOLONG;
+		goto out;
+	}
 
-	if ((res = ps2mc_rename(parent->root->portslot, path, name)) == 0)
-		d_delete(old_dentry);
+	dirent = old_dentry->d_inode->u.generic_ip;
+	ps2mcfs_free_fd(dirent);
+	if ((res = ps2mc_rename(parent->root->portslot, path, name)) == 0) {
+		ps2mcfs_free_path(dirent);
+		memcpy(dirent->name, new_dentry->d_name.name, PS2MC_NAME_MAX);
+		dirent->namelen = new_dentry->d_name.len;
+	}
+
+ out:
+	ps2sif_unlock_interruptible(ps2mcfs_lock);
 
 	return (res);
 }
 
-static int
+static struct dentry *
 ps2mcfs_dir_lookup(struct inode *dir, struct dentry *dentry)
 {
 	int res;
 	char path[PS2MC_PATH_MAX + 1];
 	struct inode *inode;
 
-	TRACE("ps2mcfs_dir_lookup(dir=%p, dent=%p): %s\n", dir, dentry,
-	      ps2mcfs_terminate_name(dentry->d_name.name, dentry->d_name.len));
+	res = ps2sif_lock_interruptible(ps2mcfs_lock, "mcfs_dir_lookup");
+	if (res < 0)
+		return ERR_PTR(res);
+	ps2mc_terminate_name(path, dentry->d_name.name, dentry->d_name.len);
+	TRACE("ps2mcfs_dir_lookup(dir=%p, dent=%p): %s\n", dir, dentry, path);
 
 	if ((res = ps2mcfs_fullpath(dir, dentry, path)) < 0 ||
-	    (res = ps2mcfs_newentry(dir, dentry, path, &inode, 0)) < 0)
-		return (res);
+	    (res = ps2mcfs_newentry(dir, dentry, path, &inode, 0)) < 0) {
+		ps2sif_unlock_interruptible(ps2mcfs_lock);
+		return ERR_PTR(res);
+	}
 	dentry->d_op = &ps2mcfs_dentry_operations;
 	d_add(dentry, inode);
+	ps2sif_unlock_interruptible(ps2mcfs_lock);
 
-	return (0);
+	return (NULL);
 }
 
 static int
@@ -281,18 +281,23 @@ ps2mcfs_dir_readdir(struct file * filp, void * dirent, filldir_t filldir)
 		   have '.' and '..' */
 		if (filp->f_pos == 0) {
 			if (filldir(dirent, ".", 1, filp->f_pos,
-				    de->ino) < 0)
+				    de->ino, DT_DIR) < 0)
 				return 0;
 			filp->f_pos++;
 		}
 		if (filp->f_pos == 1) {
 			if (filldir(dirent, "..", 2, filp->f_pos,
-				    ps2mcfs_pseudo_ino()) < 0)
+				    ps2mcfs_pseudo_ino(), DT_DIR) < 0)
 				return 0;
 			filp->f_pos++;
 		}
 	}
 	for ( ; ; ) {
+#define S_SHIFT 12
+		static int types[S_IFMT >> S_SHIFT] = {
+			[S_IFREG >> S_SHIFT]	DT_REG,
+			[S_IFDIR >> S_SHIFT]	DT_DIR,
+		};
 		path = ps2mcfs_get_path(de);
 		if (*path == '\0')
 			return -ENAMETOOLONG; /* path name might be too long */
@@ -309,7 +314,8 @@ ps2mcfs_dir_readdir(struct file * filp, void * dirent, filldir_t filldir)
 
 		/* copy directory information */
 		res = filldir(dirent, buf.name, buf.namelen,
-			      filp->f_pos, ps2mcfs_pseudo_ino());
+			      filp->f_pos, ps2mcfs_pseudo_ino(),
+			      types[(buf.mode & S_IFMT) >> S_SHIFT]);
 		if (res < 0)
 			return 0;
 		filp->f_pos++;
@@ -327,36 +333,41 @@ ps2mcfs_dir_mkdir(struct inode *dir, struct dentry *dentry, int mode)
 	struct inode *inode;
 	struct ps2mc_dirent mcdirent;
 
-	TRACE("ps2mcfs_dir_mkdir(%s)\n",
-	      ps2mcfs_terminate_name(dentry->d_name.name, dentry->d_name.len));
+	res = ps2sif_lock_interruptible(ps2mcfs_lock, "mcfs_dir_create");
+	if (res < 0)
+		return (res);
+
+	ps2mc_terminate_name(path, dentry->d_name.name, dentry->d_name.len);
+	TRACE("ps2mcfs_dir_mkdir(%s)\n", path);
 
 	if ((res = ps2mcfs_fullpath(dir, dentry, path)) < 0)
-		return res;
+		goto out;
 
 	res = ps2mc_mkdir(parent->root->portslot, path);
 	if (res < 0)
-		return (res);
+		goto out;
 
 	mcdirent.mode = mode;
 	res = ps2mc_setdir(parent->root->portslot, path,
 			   PS2MC_SETDIR_MODE, &mcdirent);
 	if (res < 0)
-		return res;
+		goto out;
 
 	res = ps2mcfs_newentry(dir, dentry, path, &inode, 0);
 	if (res < 0) {
 		ps2mc_delete(parent->root->portslot, path);
-		return (res);
+		goto out;
 	}
 
 	dir->i_nlink++;
 	d_instantiate(dentry, inode);
 
 	/* update directory size */
-	if ((res = ps2mcfs_update_inode(dir)) < 0)
-		return (res);
+	res = ps2mcfs_update_inode(dir);
+ out:
+	ps2sif_unlock_interruptible(ps2mcfs_lock);
 
-	return (0);
+	return (res);
 }
 
 static int
@@ -366,14 +377,19 @@ ps2mcfs_dir_delete(struct inode *inode, struct dentry *dentry)
 	char path[PS2MC_PATH_MAX + 1];
 	struct ps2mcfs_dirent *de = inode->u.generic_ip;
 
+	res = ps2sif_lock_interruptible(ps2mcfs_lock, "mcfs_dir_create");
+	if (res < 0)
+		return (res);
+
 	if ((res = ps2mcfs_fullpath(inode, dentry, path)) < 0)
-		return res;
+		goto out;
 
 	TRACE("ps2mcfs_dir_delete(%s): inode=%p dentry=%p\n",
 	      path, inode, dentry);
 
+	ps2mcfs_free_fd((struct ps2mcfs_dirent*)dentry->d_inode->u.generic_ip);
 	if ((res = ps2mc_delete(de->root->portslot, path)) < 0)
-		return (res);
+		goto out;
 
 	/* decrement parent directory's link count */
 	inode->i_nlink--;
@@ -383,14 +399,15 @@ ps2mcfs_dir_delete(struct inode *inode, struct dentry *dentry)
 	d_delete(dentry);
 
 	/* update directory size */
-	if ((res = ps2mcfs_update_inode(inode)) < 0)
-		return (res);
+	res = ps2mcfs_update_inode(inode);
+ out:
+	ps2sif_unlock_interruptible(ps2mcfs_lock);
 
-	return (0);
+	return (res);
 }
 
 static int
-ps2mcfs_dentry_revalidate(struct dentry *dentry)
+ps2mcfs_dentry_revalidate(struct dentry *dentry, int flags)
 {
 	struct inode *inode;
 	struct ps2mcfs_dirent *de;

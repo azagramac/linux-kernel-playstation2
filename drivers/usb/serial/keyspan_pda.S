@@ -1,4 +1,4 @@
-/*  $Id: keyspan_pda.S,v 1.1 2001/02/06 09:14:11 abe Exp $
+/*  $Id: loop.s,v 1.23 2000/03/20 09:49:06 warner Exp $
  * 
  *  Firmware for the Keyspan PDA Serial Adapter, a USB serial port based on
  *  the EzUSB microcontroller.

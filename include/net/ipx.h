@@ -24,6 +24,8 @@ typedef struct
 #define ipx_broadcast_node	"\377\377\377\377\377\377"
 #define ipx_this_node           "\0\0\0\0\0\0"
 
+#define IPX_MAX_PPROP_HOPS 8
+
 struct ipxhdr
 {
 	__u16           ipx_checksum __attribute__ ((packed));
@@ -36,26 +38,26 @@ struct ipxhdr
 #define IPX_TYPE_SAP		0x04	/* may also be 0 */
 #define IPX_TYPE_SPX		0x05	/* SPX protocol */
 #define IPX_TYPE_NCP		0x11	/* $lots for docs on this (SPIT) */
-#define IPX_TYPE_PPROP		0x14	/* complicated flood fill brdcast [Not supported] */
+#define IPX_TYPE_PPROP		0x14	/* complicated flood fill brdcast */
 	ipx_address	ipx_dest __attribute__ ((packed));
 	ipx_address	ipx_source __attribute__ ((packed));
 };
-
-#include <net/ipxcall.h>
 
 typedef struct ipx_interface {
 	/* IPX address */
 	__u32           if_netnum;
 	unsigned char	if_node[IPX_NODE_LEN];
+	atomic_t        refcnt;
 
 	/* physical device info */
-	struct device	*if_dev;
+	struct net_device	*if_dev;
 	struct datalink_proto	*if_dlink;
 	unsigned short	if_dlink_type;
 
 	/* socket support */
 	unsigned short	if_sknum;
 	struct sock	*if_sklist;
+	spinlock_t      if_sklist_lock;
 
 	/* administrative overhead */
 	int		if_ipx_offset;
@@ -71,8 +73,20 @@ typedef struct ipx_route {
 	unsigned char ir_routed;
 	unsigned char ir_router_node[IPX_NODE_LEN];
 	struct ipx_route *ir_next;
+	atomic_t      refcnt;
 }	ipx_route;
 
+#ifdef __KERNEL__
+struct ipx_cb {
+	u8 ipx_tctrl;
+	u32 ipx_dest_net;
+	u32 ipx_source_net;
+	struct {
+		u32 netnum;
+		int index;
+	} last_hop;
+};
+#endif
 #define IPX_MIN_EPHEMERAL_SOCKET	0x4000
 #define IPX_MAX_EPHEMERAL_SOCKET	0x7fff
 

@@ -1,40 +1,70 @@
 /*
- * $Id: elf.h,v 1.6 1999/02/15 02:22:10 ralf Exp $
+ * This file is subject to the terms and conditions of the GNU General Public
+ * License.  See the file "COPYING" in the main directory of this archive
+ * for more details.
  */
-#ifndef __ASM_MIPS_ELF_H
-#define __ASM_MIPS_ELF_H
+#ifndef __ASM_ELF_H
+#define __ASM_ELF_H
 
-#include <linux/autoconf.h>
+#include <linux/config.h>
 #include <linux/types.h>
 
 /* ELF register definitions */
-#ifdef CONFIG_CONTEXT_R5900
-#define ELF_NGREG	46 /* 45 + SA */
-#define ELF_NFPREG	34 /* 33 + FP_ACC */
+#ifdef CONFIG_CPU_R5900_CONTEXT
+#define ELF_NGREG	46	/* 45 + SA */
+#define ELF_NFPREG	34	/* 33 + FP_ACC */
 #else
 #define ELF_NGREG	45
 #define ELF_NFPREG	33
 #endif
 
-#ifdef CONFIG_CONTEXT_R5900
+#ifdef CONFIG_CPU_R5900_CONTEXT
 typedef __u128 elf_greg_t;
-typedef elf_greg_t elf_gregset_t[ELF_NGREG];
 #else
 typedef unsigned long elf_greg_t;
-typedef elf_greg_t elf_gregset_t[ELF_NGREG];
 #endif
+typedef elf_greg_t elf_gregset_t[ELF_NGREG];
 
 typedef double elf_fpreg_t;
 typedef elf_fpreg_t elf_fpregset_t[ELF_NFPREG];
 
 /*
- * This is used to ensure we don't load something for the wrong architecture.
+ * This is used to ensure we don't load something for the wrong architecture
+ * and also rejects IRIX binaries.
  */
-#define elf_check_arch(x) ((x) == EM_MIPS || (x) == EM_MIPS_RS4_BE)
+#ifdef CONFIG_CPU_R5900
+
+#define elf_check_arch(hdr)						\
+({									\
+	int __res = 1;							\
+	struct elfhdr *__h = (hdr);					\
+									\
+	if (__h->e_machine != EM_MIPS)					\
+		__res = 0;						\
+	__res;								\
+})
+#else
+
+#define elf_check_arch(hdr)						\
+({									\
+	int __res = 1;							\
+	struct elfhdr *__h = (hdr);					\
+									\
+	if (__h->e_machine != EM_MIPS)					\
+		__res = 0;						\
+	if (__h->e_flags & EF_MIPS_ARCH)				\
+		__res = 0;						\
+									\
+	__res;								\
+})
+
+#endif
+
+/* This one accepts IRIX binaries.  */
+#define irix_elf_check_arch(hdr)	((hdr)->e_machine == EM_MIPS)
 
 /*
  * These are used to set parameters in the core dumps.
- * FIXME(eric) I don't know what the correct endianness to use is.
  */
 #define ELF_CLASS	ELFCLASS32
 #ifdef __MIPSEB__
@@ -49,7 +79,7 @@ typedef elf_fpreg_t elf_fpregset_t[ELF_NFPREG];
 
 #ifdef __KERNEL__
 extern void mips_dump_regs(elf_greg_t *r, struct pt_regs *regs);
-#define ELF_CORE_COPY_REGS(_dest, _regs) \
+#define ELF_CORE_COPY_REGS(_dest,_regs)				\
 	mips_dump_regs(&(_dest)[0], _regs);
 #endif
 
@@ -88,11 +118,10 @@ extern void mips_dump_regs(elf_greg_t *r, struct pt_regs *regs);
    the loader.  We need to make sure that it is out of the way of the program
    that it will "exec", and that there is sufficient room for the brk.  */
 
-#define ELF_ET_DYN_BASE         (2 * TASK_SIZE / 3)
+#define ELF_ET_DYN_BASE         (TASK_SIZE / 3 * 2)
 
 #ifdef __KERNEL__
-#define SET_PERSONALITY(ex,ibcs2) \
-	current->personality = (ibcs2 ? PER_SVR4 : PER_LINUX)
+#define SET_PERSONALITY(ex, ibcs2) set_personality((ibcs2)?PER_SVR4:PER_LINUX)
 #endif
 
-#endif /* __ASM_MIPS_ELF_H */
+#endif /* __ASM_ELF_H */

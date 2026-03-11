@@ -1,14 +1,15 @@
 /*
  *
- *        Copyright (C) 2000  Sony Computer Entertainment Inc.
+ *        Copyright (C) 2000, 2002  Sony Computer Entertainment Inc.
  *
  * This file is subject to the terms and conditions of the GNU General
  * Public License Version 2. See the file "COPYING" in the main
  * directory of this archive for more details.
  *
- * $Id: path.c,v 1.7 2000/09/26 04:21:11 takemura Exp $
+ * $Id: path.c,v 1.1.2.2 2002/04/17 11:29:40 takemura Exp $
  */
 #include <linux/kernel.h>
+#include <linux/sched.h>
 #include <linux/stat.h>
 #include <linux/list.h>
 #include <linux/string.h>	/* for memmove */
@@ -41,6 +42,7 @@ ps2mcfs_init_pathcache()
 {
 	int i;
 
+	ps2sif_assertlock(ps2mcfs_lock, "mcfs_init_pathcache");
 	INIT_LIST_HEAD(&lru);
 	for (i = 0; i < ARRAYSIZEOF(items); i++) {
 		list_add(&items[i].link, &lru);
@@ -51,6 +53,7 @@ ps2mcfs_init_pathcache()
 int
 ps2mcfs_exit_pathcache()
 {
+	ps2sif_assertlock(ps2mcfs_lock, "mcfs_exit_pathcache");
 	return (0);
 }
 
@@ -59,6 +62,7 @@ static void dump(void)
 {
 	struct list_head *p;
 
+	ps2sif_assertlock(ps2mcfs_lock, "mcfs_init_pathcache");
 	for (p = lru.prev; p != &lru; p = p->prev) {
 		struct ps2mcfs_pathent *ent;
 		ent = list_entry(p, struct ps2mcfs_pathent, link);
@@ -74,6 +78,7 @@ ps2mcfs_get_path(struct ps2mcfs_dirent *dirent)
 	struct ps2mcfs_dirent *p;
 	int i;
 
+	ps2sif_lock(ps2mcfs_lock, "mcfs_get_path");
 	ent = dirent->path;
 	if (ent != NULL) {
 		list_del(&ent->link);
@@ -81,6 +86,8 @@ ps2mcfs_get_path(struct ps2mcfs_dirent *dirent)
 		ent->inuse++;
 		DPRINT(DBG_PATHCACHE, "get_path: %s(count=%d)\n",
 		       ent->pathname, ent->inuse);
+		ps2sif_unlock(ps2mcfs_lock);
+
 		return (ent->pathname);
 	}
 
@@ -90,6 +97,8 @@ ps2mcfs_get_path(struct ps2mcfs_dirent *dirent)
 #ifdef PS2MCFS_DEBUG
 		dump();
 #else
+		ps2sif_unlock(ps2mcfs_lock);
+
 		return (NULL); /* This will make oops */
 #endif
 	}
@@ -124,6 +133,7 @@ ps2mcfs_get_path(struct ps2mcfs_dirent *dirent)
 		ARRAYSIZEOF(ent->pathname) - i);
 
 	DPRINT(DBG_PATHCACHE, "get_path: %s\n", ent->pathname);
+	ps2sif_unlock(ps2mcfs_lock);
 
 	return (ent->pathname);
 }
@@ -131,15 +141,19 @@ ps2mcfs_get_path(struct ps2mcfs_dirent *dirent)
 void
 ps2mcfs_put_path(struct ps2mcfs_dirent *dirent, const char *path)
 {
-	if (dirent->path == NULL)
-		return;
+
+	ps2sif_lock(ps2mcfs_lock, "mcfs_put_path");
+	if (dirent->path != NULL) {
 #ifdef PS2MCFS_DEBUG
-	if (dirent->path->pathname != path)
-		DPRINT(DBG_PATHCACHE, "ps2mcfs_put_path: something wrong...\n");
+		if (dirent->path->pathname != path)
+			DPRINT(DBG_PATHCACHE,
+			       "ps2mcfs_put_path: something wrong...\n");
 #endif
-	dirent->path->inuse--;
-	DPRINT(DBG_PATHCACHE, "put_path: %s(count=%d)\n",
-	       dirent->path->pathname, dirent->path->inuse);
+		dirent->path->inuse--;
+		DPRINT(DBG_PATHCACHE, "put_path: %s(count=%d)\n",
+		       dirent->path->pathname, dirent->path->inuse);
+	}
+	ps2sif_unlock(ps2mcfs_lock);
 }
 
 void
@@ -147,18 +161,20 @@ ps2mcfs_free_path(struct ps2mcfs_dirent *dirent)
 {
 	struct ps2mcfs_pathent *ent;
 
-	if (dirent->path == NULL)
-		return;
-	ent = dirent->path;
+	ps2sif_lock(ps2mcfs_lock, "mcfs_free_path");
+	if (dirent->path != NULL) {
+		ent = dirent->path;
 #ifdef PS2MCFS_DEBUG
-	DPRINT(DBG_PATHCACHE, "ps2mcfs_free_path: %s(count=%d)\n",
-	       ent->pathname, ent->inuse);
-	if (ent->inuse)
-		printk(KERN_CRIT "ps2mcfs: path name '%s' refcount != 0\n",
-		       ent->pathname);
+		DPRINT(DBG_PATHCACHE, "ps2mcfs_free_path: %s(count=%d)\n",
+		       ent->pathname, ent->inuse);
+		if (ent->inuse)
+			printk(KERN_CRIT "ps2mcfs: path name '%s' refcount != 0\n",
+			       ent->pathname);
 #endif
-	ent->dirent = NULL;
-	dirent->path = NULL;
-	list_del(&ent->link);
-	list_addtail(&ent->link, &lru);
+		ent->dirent = NULL;
+		dirent->path = NULL;
+		list_del(&ent->link);
+		list_addtail(&ent->link, &lru);
+	}
+	ps2sif_unlock(ps2mcfs_lock);
 }

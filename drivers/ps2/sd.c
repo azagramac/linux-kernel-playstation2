@@ -1,58 +1,73 @@
 /*
  *  PlayStation 2 Sound driver
  *
- *        Copyright (C) 2000, 2001  Sony Computer Entertainment Inc.
+ *        Copyright (C) 2000-2002  Sony Computer Entertainment Inc.
  *
  * This file is subject to the terms and conditions of the GNU General
  * Public License Version 2. See the file "COPYING" in the main
  * directory of this archive for more details.
  *
- * $Id: sd.c,v 1.36.2.3 2001/09/19 10:08:22 takemura Exp $
+ * $Id: sd.c,v 1.1.2.18 2003/05/20 06:32:37 oku Exp $
+ *
+ * History:
+ * 2002/05/22 Improved SNDCTL_DSP_GETODELAY (SCE)
  */
 
 #include <linux/module.h>
 #include <linux/kernel.h>
 #include <linux/init.h>
-#include <linux/malloc.h>
+#include <linux/slab.h>
 #include <linux/interrupt.h>
 #include <linux/soundcard.h>
 #include <linux/autoconf.h>
 #include <asm/io.h>
 #include <asm/addrspace.h>
 #include <asm/uaccess.h>
-#include <asm/spinlock.h>
+#include <asm/smplock.h>
 #include <asm/ps2/sifdefs.h>
 #include <asm/ps2/siflock.h>
+#include <asm/ps2/bootinfo.h>
 #include <asm/ps2/sound.h>
-#include "../sound/soundmodule.h"
 #include "../sound/sound_config.h"
+#include "iopmem.h"
+
+#define PS2SD_DMA_ADDR_CHECK
+#define PS2SD_USE_THREAD
+
 #include "sd.h"
 #include "sdmacro.h"
 #include "sdcall.h"
 
-//#define PS2SD_DMA_ADDR_CHECK
-#define PS2SD_SUPPORT_MEMIN32
-
 /*
  * macro defines
  */
-#define INIT_REGDEV		(1 <<  0)
-#define INIT_UNIT		(1 <<  1)
-#define INIT_IOP		(1 <<  3)
-#define INIT_DMACALLBACK    	(1 <<  4)
-#define INIT_IOPZERO    	(1 <<  5)
-#define INIT_REGMIXERDEV	(1 <<  6)
-#define INIT_TIMER		(1 <<  7)
-#define INIT_BUFFERALLOC	(1 <<  8)
+#define PS2SD_INIT_REGDEV	(1 <<  0)
+#define PS2SD_INIT_UNIT		(1 <<  1)
+#define PS2SD_INIT_IOP		(1 <<  3)
+#define PS2SD_INIT_DMACALLBACK  (1 <<  4)
+#define PS2SD_INIT_IOPZERO    	(1 <<  5)
+#define PS2SD_INIT_REGMIXERDEV	(1 <<  6)
+#define PS2SD_INIT_TIMER	(1 <<  7)
+#define PS2SD_INIT_BUFFERALLOC	(1 <<  8)
+#define PS2SD_INIT_THREAD	(1 <<  9)
 
 #define DEVICE_NAME	"PS2 Sound"
 
 #define BUFUNIT	1024		/* don't change this */
+#define INTRSIZE 512		/* don't change this */
 #define CNVBUFSIZE (BUFUNIT*2)
 #define INTBUFSIZE BUFUNIT	/* don't change this */
 #define SPU2SPEED 48000		/* 48KHz */
 #define SPU2FMT AFMT_S16_LE
 #define SUPPORTEDFMT	(AFMT_S16_LE)
+
+#define UNIT0_FLAGS	0
+#ifdef CONFIG_PS2_SD_ALTPCM
+#define UNIT1_FLAGS	0
+#else
+#define UNIT1_FLAGS	(PS2SD_UNIT_NOPCM)
+#endif
+#define UNIT2_FLAGS	(PS2SD_UNIT_EXCLUSIVE)
 
 #define MIN(a, b)	((a) < (b) ? (a) : (b))
 #define PS2SD_MINIMUM_BUFSIZE		(BUFUNIT * 2)	/* 2KB */
@@ -76,6 +91,21 @@
 	(a) = (b); \
 	(b) = tmp; \
     } while (0)
+
+#define CHECKBUFRANGE
+#ifdef CHECKBUFRANGE
+#define CHECK_BUF_RANGE(startaddr, bufsize, tailaddr, size, count) \
+    do { \
+	if ((startaddr + bufsize) < (tailaddr + size)) { \
+		printk("Out of range: end of buf = 0x%p (start 0x%p + bufsize 0x%x), \
+but writing at 0x%p (tail 0x%p + size 0x%x), bufcount = %d\n", \
+		       startaddr + bufsize, startaddr ,bufsize, tailaddr + size, \
+		       tailaddr, size, count); \
+	} \
+    } while (0)
+#else
+#define CHECK_BUF_RANGE(startaddr, bufsize, tailaddr, size) do {} while (0)
+#endif
 
 /*
  * data types
@@ -107,7 +137,7 @@ char *dmastatnames[] = {
 /*
  * function prototypes
  */
-static void ps2sd_cleanup(void);
+void ps2sd_cleanup(void);
 static int ps2sd_init(void);
 
 static loff_t ps2sd_llseek(struct file *, loff_t, int);
@@ -118,6 +148,18 @@ static int ps2sd_mmap(struct file *, struct vm_area_struct *);
 static int ps2sd_ioctl(struct inode *, struct file *, unsigned int, unsigned long);
 static int ps2sd_open(struct inode *, struct file *);
 static int ps2sd_release(struct inode *, struct file *);
+static void ps2sd_setup(void);
+static int ps2sd_command_end(struct ps2sd_unit_context *devc);
+static void ps2sd_mute(struct ps2sd_unit_context *);
+static void ps2sd_unmute(struct ps2sd_unit_context *);
+
+#ifdef PS2SD_USE_THREAD
+static int ps2sd_thread(void *);
+static int ps2sd_intr(void *, int);
+#else
+#define ps2sd_intr ps2sd_dmaintr
+#endif
+static int ps2sd_dmaintr(void* argx, int dmach);
 
 static int adjust_bufsize(int size);
 static int alloc_buffer(struct ps2sd_unit_context *devc);
@@ -136,11 +178,8 @@ static int set_format(struct ps2sd_unit_context *, int, int, int, int);
  */
 unsigned long ps2sd_debug = 0;
 struct ps2sd_module_context ps2sd_mc;
-#ifdef PS2SD_SUPPORT_MEMIN32
+struct ps2iopmem_list ps2sd_unit2_iopmemlist;
 struct ps2sd_unit_context ps2sd_units[3];
-#else
-struct ps2sd_unit_context ps2sd_units[2];
-#endif
 int ps2sd_nunits = ARRAYSIZEOF(ps2sd_units);
 struct ps2sd_mixer_context ps2sd_mixers[1];
 int ps2sd_nmixers = ARRAYSIZEOF(ps2sd_mixers);
@@ -154,39 +193,64 @@ int ps2sd_normal_debug;
 int ps2sd_debug_hook = 0;
 #endif
 
-#ifdef MODULE
-EXPORT_NO_SYMBOLS;
 MODULE_PARM(ps2sd_debug, "i");
-#ifdef CONFIG_T10000_DEBUG_HOOK
-MODULE_PARM(ps2sd_debug_hook, "0-1i");
-#endif
 MODULE_PARM(ps2sd_dmabufsize, "i");
 MODULE_PARM(ps2sd_iopbufsize, "i");
 MODULE_PARM(ps2sd_max_dmabufsize, "i");
 MODULE_PARM(ps2sd_max_iopbufsize, "i");
+#ifdef CONFIG_T10000_DEBUG_HOOK
+MODULE_PARM(ps2sd_debug_hook, "0-1i");
 #endif
 
 static struct file_operations ps2sd_dsp_fops = {
-	&ps2sd_llseek,
-	&ps2sd_read,
-	&ps2sd_write,
-	NULL,		/* readdir */
-	&ps2sd_poll,
-	&ps2sd_ioctl,
-	&ps2sd_mmap,
-	&ps2sd_open,
-	NULL,		/* flush */
-	&ps2sd_release,
-	NULL,		/* fsync */
-	NULL,		/* fasync */
-	NULL,		/* check_media_change */
-	NULL,		/* revalidate */
-	NULL,		/* lock */
+	owner:		THIS_MODULE,
+	llseek:		ps2sd_llseek,
+	read:		ps2sd_read,
+	write:		ps2sd_write,
+	poll:		ps2sd_poll,
+	ioctl:		ps2sd_ioctl,
+	mmap:		ps2sd_mmap,
+	open:		ps2sd_open,
+	release:	ps2sd_release,
 };
 
 /*
  * function bodies
  */
+/*
+ * retrieve a value of counter register,
+ * which is counting CPU clock.
+ *
+ * PS2 CPU clock is 294.912MHz.
+ * 294.912MHz = 294912000
+ *  = 2048 * 3 * 48000
+ *  = 2^15 * 9 * 1000
+ */
+static inline __u32
+getcounter(void)
+{
+        __u32 r;
+        asm volatile (
+                "mfc0   %0,$9;"
+                : "=r" (r) /* output */
+                :
+           );
+	return (r);
+}
+
+static inline __u32
+convertusec(int32_t c)
+{
+	/* usec = counter * 1000000 / 294912000 */
+	return (c / 128 * 1000 / 2304);
+}
+
+static inline int
+getudelay(struct ps2sd_unit_context *devc)
+{
+	return (convertusec(getcounter() - devc->prevdmaintr));
+}
+
 static inline int
 dest_to_src_bytes(struct ps2sd_unit_context *devc, int dest_bytes)
 {
@@ -213,7 +277,7 @@ setdmastate(struct ps2sd_unit_context *devc, int curstat, int newstat, char *cau
 	int res;
 	unsigned long flags;
 
-	spin_lock_irqsave(&devc->lock, flags);
+	spin_lock_irqsave(&devc->spinlock, flags);
 	if (devc->dmastat == curstat) {
 		DPRINT(DBG_DMASTAT,
 		       "core%d %s->%s, '%s'\n", devc->core,
@@ -228,7 +292,8 @@ setdmastate(struct ps2sd_unit_context *devc, int curstat, int newstat, char *cau
 		       dmastatnames[devc->dmastat], cause);
 		res = -1;
 	}
-	spin_unlock_irqrestore(&devc->lock, flags);
+	wake_up(&devc->dmastat_wq);
+	spin_unlock_irqrestore(&devc->spinlock, flags);
 
 	return res;
 }
@@ -242,11 +307,11 @@ ps2sd_timer(unsigned long data)
 		DPRINT(DBG_INFO, "DMA%d seems to be hunging up\n",
 		       devc->dmach);
 		if (setdmastate(devc, DMASTAT_RUNNING, DMASTAT_STOPPING,
-				"DMA seems to be hunging up") ==0 ){
+				"DMA seems to be hunging up") == 0 ||
+		    setdmastate(devc, DMASTAT_STOPREQ, DMASTAT_STOPPING,
+				"DMA seems to be hunging up") == 0){
 			/* mute */
-			ps2sdcall_set_reg(SB_SOUND_REG_MMIX(devc->core),
-				~(SD_MMIX_MINEL | SD_MMIX_MINER |
-				  SD_MMIX_MINL | SD_MMIX_MINR));
+			ps2sd_mute(devc);
 			devc->lockq.routine = stop_sequence0;
 			devc->lockq.arg = devc;
 			devc->lockq.name = "stop by timer";
@@ -258,6 +323,27 @@ ps2sd_timer(unsigned long data)
 		devc->timer.expires = jiffies + devc->timeout;
 		add_timer(&devc->timer);
 	}
+}
+
+static inline void
+ps2sd_iopdma(ps2sif_dmadata_t *sdd, int len)
+{
+	unsigned int dmaid;
+
+	dmaid = ps2sif_setdma_wait(sdd, len);
+	ps2sif_dmastat_wait(dmaid);
+}
+
+static inline int
+ps2sd_iopdma_interruptible(ps2sif_dmadata_t *sdd, int len)
+{
+	unsigned int dmaid;
+
+	if ((dmaid = ps2sif_setdma_wait_interruptible(sdd, len)) == 0 ||
+	    0 <= ps2sif_dmastat_wait_interruptible(dmaid))
+		return (-ERESTART);
+
+	return (0);
 }
 
 /*
@@ -280,59 +366,58 @@ flush_intbuf(struct ps2sd_unit_context *devc, int nonblock)
 {
 	int res, i, buftail, bufcount;
 	unsigned long flags;
+	DECLARE_WAITQUEUE(wait, current);
 
 	TRACE("flush_intbuf\n");
+	spin_lock_irqsave(&devc->spinlock, flags);
+	add_wait_queue(&devc->write_wq, &wait);
+	res = -EINVAL; /* failsafe */
 	for ( ; ; ) {
 		/* is dma buffer space available? */
-		spin_lock_irqsave(&devc->lock, flags);
 		buftail = devc->dmabuftail;
 		bufcount = devc->dmabufcount;
-		spin_unlock_irqrestore(&devc->spinlock, flags);
 
-		if (bufcount < devc->dmabufsize)
+		if (bufcount < devc->dmabufsize) {
+			res = 0;
 			break;
+		}
 
 		/* no space */
 		if (nonblock) {
-			return -EBUSY;
+			res = -EBUSY;
+			break;
 		}
 		if ((res = start(devc)) < 0)
-			return res;
-		interruptible_sleep_on(&devc->waitq);
+			break;
+		set_current_state(TASK_INTERRUPTIBLE);
+		spin_unlock_irq(&devc->spinlock);
+		schedule();
+		spin_lock_irq(&devc->spinlock);
 		if (signal_pending(current)) {
 			DPRINT(DBG_INFO, "flush_intbuf(): interrupted\n");
-			return -ERESTARTSYS;
+			res = -ERESTARTSYS;
+			break;
 		}
 		TRACE2("flush_intbuf loop\n");
 		continue;
 	}
+	remove_wait_queue(&devc->write_wq, &wait);
+	spin_unlock_irqrestore(&devc->spinlock, flags);
+	if (res != 0)
+		return (res);
 
 	/* now, we have at least BUFUNIT space in dma buffer */
 	/* convert into 512 bytes interleaved format */
 	if (devc->flags & PS2SD_UNIT_INT512) {
 		memcpy(&devc->dmabuf[buftail], devc->intbuf, BUFUNIT);
 	} else {
-#ifdef PS2SD_SUPPORT_MEMIN32
-		if(devc->flags & PS2SD_UNIT_MEMIN32) {
-			unsigned int *isrc, *idst;
-			isrc = (unsigned int*)devc->intbuf;
-			idst = (unsigned int*)&devc->dmabuf[buftail];
-			for (i = 0; i < BUFUNIT/sizeof(u_int)/2; i++) {
-				idst[0] = *isrc++;
-				idst[BUFUNIT/sizeof(u_int)/2] = *isrc++;
-				idst++;
-			}
-		} else
-#endif
-		{
-			unsigned short *src, *dst;
-			src = (unsigned short*)devc->intbuf;
-			dst = (unsigned short*)&devc->dmabuf[buftail];
-			for (i = 0; i < BUFUNIT/sizeof(u_short)/2; i++) {
-				dst[0] = *src++;
-				dst[BUFUNIT/sizeof(u_short)/2] = *src++;
-				dst++;
-			}
+		unsigned short *src, *dst;
+		src = (unsigned short*)devc->intbuf;
+		dst = (unsigned short*)&devc->dmabuf[buftail];
+		for (i = 0; i < BUFUNIT/sizeof(u_short)/2; i++) {
+			dst[0] = *src++;
+			dst[BUFUNIT/sizeof(u_short)/2] = *src++;
+			dst++;
 		}
 	}
 	ps2sif_writebackdcache(&devc->dmabuf[buftail], BUFUNIT);
@@ -341,7 +426,7 @@ flush_intbuf(struct ps2sd_unit_context *devc, int nonblock)
 	buftail %= devc->dmabufsize;
 	bufcount += BUFUNIT;
 	devc->intbufcount = 0;
-	spin_lock_irqsave(&devc->lock, flags);
+	spin_lock_irqsave(&devc->spinlock, flags);
 	devc->dmabuftail = buftail;
 	devc->dmabufcount += BUFUNIT;
 	spin_unlock_irqrestore(&devc->spinlock, flags);
@@ -354,6 +439,7 @@ flush_cnvbuf(struct ps2sd_unit_context *devc)
 {
 	int n;
 
+	preempt_disable();
 	if (devc->noconversion) {
 		TRACE("flush_cnvbuf no conversion\n");
 		n = MIN(INTBUFSIZE - devc->intbufcount, 
@@ -395,6 +481,7 @@ flush_cnvbuf(struct ps2sd_unit_context *devc)
 		DPRINT(DBG_VERBOSE, "dma%d: flush_cnvbuf convert %d -> %d bytes cnvbufcount=%d intbufcount=%d\n",
 		       devc->dmach, scount, dcount, devc->cnvbufcount, devc->intbufcount);
 	}
+	preempt_enable();
 }
 
 static int
@@ -402,6 +489,7 @@ post_buffer(struct ps2sd_unit_context *devc)
 {
 	int res;
 	unsigned long flags;
+
 
 	/* just falesafe, this sould not occur */
 	if (devc->samplesize == 0) {
@@ -432,10 +520,10 @@ post_buffer(struct ps2sd_unit_context *devc)
 			return res;
 	}
 
-	spin_lock_irqsave(&devc->lock, flags);
+	spin_lock_irqsave(&devc->spinlock, flags);
 	if (devc->dmastat == DMASTAT_STOP &&
 	    devc->dmabufcount != 0) {
-		spin_unlock_irqrestore(&devc->lock, flags);
+		spin_unlock_irqrestore(&devc->spinlock, flags);
 		memset(devc->intbuf, 0, INTBUFSIZE);
 		DPRINT(DBG_INFO, "pad dma buf %d bytes\n", 
 		       devc->iopbufsize/2 - devc->dmabufcount);
@@ -446,7 +534,7 @@ post_buffer(struct ps2sd_unit_context *devc)
 		}
 		start(devc);
 	} else {
-		spin_unlock_irqrestore(&devc->lock, flags);
+		spin_unlock_irqrestore(&devc->spinlock, flags);
 	}
 
 	return 0;
@@ -476,6 +564,9 @@ ps2sd_write(struct file *filp, const char *buffer, size_t count, loff_t *ppos)
 	DPRINT(DBG_WRITE, "write %dbytes head=%p cnt=0x%x\n",
 	       count, &devc->dmabuf[devc->dmabuftail], devc->dmabufcount);
 
+	if (devc->cnvbuf == NULL)
+		return -EINVAL; /* no PCM buffers allocated */
+
 	ret = 0;
 	while (0 < count) {
 		int n;
@@ -488,14 +579,19 @@ ps2sd_write(struct file *filp, const char *buffer, size_t count, loff_t *ppos)
 		 * copy into format conversion buffer
 		 * user space -> cnvbuf
 		 */
+		preempt_disable();
 		if (0 < (n = CNVBUFSIZE - devc->cnvbufcount)) {
 			if (devc->cnvbufhead <= devc->cnvbuftail)
 				n = CNVBUFSIZE - devc->cnvbuftail;
 			if (count < n) {
 				n = count;
 			}
+
+			CHECK_BUF_RANGE(&devc->cnvbuf[0], CNVBUFSIZE, &devc->cnvbuf[devc->cnvbuftail], n,
+					devc->cnvbufcount);
 			if (copy_from_user(&devc->cnvbuf[devc->cnvbuftail],
 					   buffer, n)) {
+				preempt_enable();
 				return ret ? ret : -EFAULT;
 			}
 			DPRINT(DBG_VERBOSE, "dma%d: copy_from_user %d bytes\n", devc->dmach, n);
@@ -506,6 +602,7 @@ ps2sd_write(struct file *filp, const char *buffer, size_t count, loff_t *ppos)
 			buffer += n;
 			ret += n;
 		}
+		preempt_enable();
 
 		/* 
 		 * format conversion
@@ -525,7 +622,7 @@ ps2sd_write(struct file *filp, const char *buffer, size_t count, loff_t *ppos)
 		}
 
 		/* kick DMA */
-		if (devc->iopbufsize/2 <= devc->dmabufcount)
+		if (devc->iopbufsize <= devc->dmabufcount)
 			if ((res = start(devc)) < 0)
 				return ret ? ret : res;
 	}
@@ -542,9 +639,9 @@ ps2sd_poll(struct file *filp, struct poll_table_struct *wait)
 	unsigned int mask = 0;
 
 	devc = PS2SD_DEVC(filp);
-	poll_wait(filp, &devc->waitq, wait);
+	poll_wait(filp, &devc->write_wq, wait);
 
-	spin_lock_irqsave(&devc->lock, flags);
+	spin_lock_irqsave(&devc->spinlock, flags);
 	space = devc->dmabufsize - devc->dmabufcount;
 	spin_unlock_irqrestore(&devc->spinlock, flags);
 
@@ -563,7 +660,7 @@ ps2sd_mmap(struct file *filp, struct vm_area_struct *vma)
 static int
 ps2sd_ioctl(struct inode *inode, struct file *filp, unsigned int cmd, unsigned long arg)
 {
-	int val, res;
+	int i, val, res, dmabytes;
 	unsigned long flags;
 	struct ps2sd_unit_context *devc;
         audio_buf_info abinfo;
@@ -598,7 +695,8 @@ ps2sd_ioctl(struct inode *inode, struct file *filp, unsigned int cmd, unsigned l
 		return res;
 
 	case SNDCTL_DSP_SPEED:
-                get_user_ret(val, (int *)arg, -EFAULT);
+		if (get_user(val, (int *)arg))
+			return (-EFAULT);
 		DPRINT(DBG_IOCTL, "ioctl(SNDCTL_DSP_SPEED): %d\n", val);
 		if (0 <= val) {
 			if ((res = set_format(devc, devc->format,
@@ -608,13 +706,15 @@ ps2sd_ioctl(struct inode *inode, struct file *filp, unsigned int cmd, unsigned l
 		return put_user(devc->speed, (int *)arg);
 
 	case SNDCTL_DSP_STEREO:
-                get_user_ret(val, (int *)arg, -EFAULT);
+		if (get_user(val, (int *)arg))
+			return (-EFAULT);
 		DPRINT(DBG_IOCTL, "ioctl(SNDCTL_DSP_STEREO): %s\n",
 		       val ? "stereo" : "monaural");
 		return set_format(devc, devc->format, devc->speed, val, 0);
 
 	case SNDCTL_DSP_CHANNELS:
-		get_user_ret(val, (int *)arg, -EFAULT);
+		if (get_user(val, (int *)arg))
+			return (-EFAULT);
 		DPRINT(DBG_IOCTL, "ioctl(SNDCTL_DSP_CHANNELS): %d\n", val);
 		if (val == 1) /* momaural */
 			return set_format(devc, devc->format, devc->speed,0,0);
@@ -632,7 +732,8 @@ ps2sd_ioctl(struct inode *inode, struct file *filp, unsigned int cmd, unsigned l
 		break;
 
 	case SNDCTL_DSP_SETFMT: /* Selects ONE fmt*/
-		get_user_ret(val, (int *)arg, -EFAULT);
+		if (get_user(val, (int *)arg))
+			return (-EFAULT);
 		DPRINT(DBG_IOCTL, "ioctl(SNDCTL_DSP_SETFMT): %x\n", val);
 		if (val != AFMT_QUERY) {
 			if ((res = set_format(devc, val, devc->speed,
@@ -658,7 +759,7 @@ ps2sd_ioctl(struct inode *inode, struct file *filp, unsigned int cmd, unsigned l
 	case SNDCTL_DSP_GETOSPACE:
 		/*DPRINT(DBG_IOCTL, "ioctl(SNDCTL_DSP_GETOSPACE)\n");
 		 */
-		spin_lock_irqsave(&devc->lock, flags);
+		spin_lock_irqsave(&devc->spinlock, flags);
 		abinfo.fragsize = dest_to_src_bytes(devc, devc->iopbufsize/2);
 		abinfo.bytes = dest_to_src_bytes(devc, 
 						 devc->dmabufsize -
@@ -666,6 +767,7 @@ ps2sd_ioctl(struct inode *inode, struct file *filp, unsigned int cmd, unsigned l
 		abinfo.fragstotal = devc->dmabufsize / (devc->iopbufsize/2);
 		abinfo.fragments = (devc->dmabufsize - devc->dmabufcount) /
 					(devc->iopbufsize/2);
+		spin_unlock_irqrestore(&devc->spinlock, flags);
 		return copy_to_user((void *)arg, &abinfo, sizeof(abinfo)) ? -EFAULT : 0;
 
 	case SNDCTL_DSP_GETISPACE:
@@ -684,13 +786,31 @@ ps2sd_ioctl(struct inode *inode, struct file *filp, unsigned int cmd, unsigned l
 		/* How many bytes are there in the buffer? */
 		if (!(filp->f_mode & FMODE_WRITE))
 			return -EINVAL;
-		spin_lock_irqsave(&devc->lock, flags);
+		spin_lock_irqsave(&devc->spinlock, flags);
+		if (devc->dmastat == DMASTAT_RUNNING) {
+		    dmabytes = devc->iopbufsize/2;
+		    if (devc->prevdmaintrvalid) {
+			dmabytes -= (192*getudelay(devc)/1000);
+		    } else {
+			dmabytes -= (192*(getudelay(devc) - 1000)/1000);
+		    }
+		} else {
+		    dmabytes = 0;
+		}
 		val = dest_to_src_bytes(devc,
 					devc->dmabufcount +
 					devc->intbufcount +
-					devc->iopbufsize/2);
+					dmabytes);
 		val += devc->cnvbufcount;
-		spin_unlock_irqrestore(&devc->lock, flags);
+		DPRINT(DBG_INTR, "%s%s val=%d dma=%d int=%d iop=%d cnv=%d\n",
+		       devc->dmastat == DMASTAT_RUNNING ? "run" : "stop",
+		       devc->prevdmaintrvalid ? " " : "?",
+		       val,
+		       devc->dmabufcount,
+		       devc->intbufcount,
+		       dmabytes,
+		       devc->cnvbufcount);
+		spin_unlock_irqrestore(&devc->spinlock, flags);
 		return put_user(val, (int *)arg);
 
 	case SNDCTL_DSP_GETIPTR:
@@ -700,12 +820,12 @@ ps2sd_ioctl(struct inode *inode, struct file *filp, unsigned int cmd, unsigned l
 
 	case SNDCTL_DSP_GETOPTR:
 		DPRINT(DBG_IOCTL, "ioctl(SNDCTL_DSP_GETOPTR)\n");
-		spin_lock_irqsave(&devc->lock, flags);
+		spin_lock_irqsave(&devc->spinlock, flags);
                 cinfo.bytes = dest_to_src_bytes(devc,devc->total_output_bytes);
                 cinfo.blocks = devc->total_output_bytes / (devc->iopbufsize/2);
                 cinfo.ptr = 0;
-		spin_unlock_irqrestore(&devc->lock, flags);
-                return copy_to_user((void *)arg, &cinfo, sizeof(cinfo));
+		spin_unlock_irqrestore(&devc->spinlock, flags);
+                return copy_to_user((void *)arg, &cinfo, sizeof(cinfo)) ? -EFAULT : 0;
 
 	case SNDCTL_DSP_GETBLKSIZE:
 		DPRINT(DBG_IOCTL, "ioctl(SNDCTL_DSP_GETBLKSIZE)\n");
@@ -713,7 +833,8 @@ ps2sd_ioctl(struct inode *inode, struct file *filp, unsigned int cmd, unsigned l
 				(int *)arg);
 
 	case SNDCTL_DSP_SETFRAGMENT:
-                get_user_ret(val, (int *)arg, -EFAULT);
+                if (get_user(val, (int *)arg))
+			return (-EFAULT);
 		DPRINT(DBG_IOCTL,
 		       "ioctl(SNDCTL_DSP_SETFRAGMENT) size=2^%d, max=%d\n",
 		       (val & 0xffff), ((val >> 16) & 0xffff));
@@ -734,117 +855,9 @@ ps2sd_ioctl(struct inode *inode, struct file *filp, unsigned int cmd, unsigned l
 	case SOUND_PCM_READ_FILTER:
 		return -EINVAL;
 
-	/*
-	 * SPU2 voice transfer
-	 */
-#if 0 /* This function isn't implemented yet */
-	case PS2SDCTL_VOICE_GET:
-	    DPRINT(DBG_IOCTL, "ioctl(PS2SDCTL_VOICE_GET)\n");
-	    if(copy_from_user(&voice_data, (char *)arg, sizeof(voice_data)))
-		return -EFAULT;
-	    break;
-#endif
-	case PS2SDCTL_VOICE_PUT:
-	    {
-		ps2sd_voice_data voice_data;
-		int i, res;
-	    
-		DPRINT(DBG_IOCTL, "ioctl(PS2SDCTL_VOICE_PUT)\n");
-		if (copy_from_user(&voice_data, (char *)arg, sizeof(voice_data)) ||
-		    !access_ok(VERIFY_READ, voice_data.data, voice_data.len))
-		    return -EFAULT;
-
-		/*
-		 * NOTE: if dma state is 'STOP', the state will stay in 
-		 * 'STOP' while you own the lock because no one can start dma
-		 * without the lock. see start().
-		 */
-		CHECKPOINT("voice transfer getting lock");
-		if (ps2sif_lock(ps2sd_mc.lock, "voice DMA") < 0)
-		    return -EBUSY;
-
-		/*
-		 * seek idle DMA channel for buffer space
-		 */
-		if (devc->dmastat != DMASTAT_STOP ||
-		    (devc->flags & PS2SD_UNIT_EXCLUSIVE)) {
-		    for (i = 0; i < ps2sd_nunits; i++) {
-			if (ps2sd_units[i].dmastat == DMASTAT_STOP &&
-			    !(devc->flags & PS2SD_UNIT_EXCLUSIVE)) {
-			    devc = &ps2sd_units[i];
-			    break;
-			}
-		    }
-		}
-
-		if (devc->dmastat != DMASTAT_STOP) {
-		    /* all channels are in use */
-		    ps2sif_unlock(ps2sd_mc.lock);
-		    return -EBUSY;
-		}
-
-		i = 0;
-		res = 0;
-		voice_data.len = ALIGN(voice_data.len, 64);
-		while (i < voice_data.len) {
-		    int n, resiop;
-		    ps2sif_dmadata_t dmacmd;
-
-		    /* copy from user space to kernel space */
-		    n = MIN(voice_data.len - i, devc->iopbufsize);
-		    if (copy_from_user(devc->dmabuf, &voice_data.data[i], n)) {
-			ps2sif_unlock(ps2sd_mc.lock);
-			return res ? res : -EFAULT;
-		    }
-
-		    /* copy from kernel space to IOP */
-		    dmacmd.data = (u_int)devc->dmabuf;
-		    dmacmd.addr = (u_int)devc->iopbuf;
-		    dmacmd.size = n;
-		    dmacmd.mode = 0;
-		    ps2sif_writebackdcache(devc->dmabuf, n);
-		    while (ps2sif_setdma(&dmacmd, 1) == 0)
-			;
-
-		    /*
-		     * You don't have to wait for DMA completion because
-		     * no RPC will be transfered to IOP before the DMA session.
-		     */
-		    if (ps2sdcall_voice_trans(devc->dmach, 
-					      SB_SOUND_TRANS_MODE_WRITE|
-					      SB_SOUND_TRANS_MODE_PIO,
-					      devc->iopbuf,
-					      voice_data.spu2_addr,
-					      n, &resiop) < 0 ||
-			resiop < 0) {
-			/* can't invoke RPC or fail to transfer */
-			ps2sif_unlock(ps2sd_mc.lock);
-			return res ? res : -EIO;
-		    }
-#if 0
-		    /*
-		     * don't call voice_trans_stat() if transmission mode
-		     * is PIO or DMA callback is installed.
-		     */
-		    if (ps2sdcall_voice_trans_stat(devc->dmach,
-						   SB_SOUND_TRANSSTAT_WAIT,
-						   &resiop) < 0) {
-			/* can't invoke RPC */
-			ps2sif_unlock(ps2sd_mc.lock);
-			return res ? res : -EIO;
-		    }
-#endif
-
-		    voice_data.spu2_addr += n;
-		    i += n;
-		    res += n;
-		}
-		ps2sif_unlock(ps2sd_mc.lock);
-		return res;
-	    }
-	    break;
 	case PS2SDCTL_SET_INTMODE:
-	    get_user_ret(val, (int *)arg, -EFAULT);
+	    if (get_user(val, (int *)arg))
+		return (-EFAULT);
 	    switch (val) {
 	    case PS2SD_INTMODE_NORMAL:
 		DPRINT(DBG_IOCTL, "ioctl(PS2SDCTL_SET_INTMODE): normal\n");
@@ -858,7 +871,206 @@ ps2sd_ioctl(struct inode *inode, struct file *filp, unsigned int cmd, unsigned l
 		return (-EINVAL);
 	    }
 	    return (0);
+
+	case PS2SDCTL_SET_SPDIFMODE:
+	    if (get_user(val, (int *)arg))
+		return (-EFAULT);
+	    if (ps2sdcall_set_coreattr(SB_SOUND_CA_SPDIF_MODE, val) < 0)
+	      return (-EIO);
+	    return (0);
+
+	case PS2SDCTL_IOP_ALLOC:
+	    {
+		ps2sd_voice_data data;
+
+		if (devc->iopmemlist == NULL)
+		    return (-EINVAL);
+		if (copy_from_user(&data, (char *)arg, sizeof(data)))
+		    return (-EFAULT);
+
+		DPRINT(DBG_COMMAND,
+		       "ioctl(PS2SDCTL_IOP_ALLOC): %d bytes...\n",
+		       data.len);
+		data.addr = ps2iopmem_alloc(devc->iopmemlist, data.len);
+		DPRINT(DBG_COMMAND,
+		       "ioctl(PS2SDCTL_IOP_ALLOC): 0x%x\n",
+		       data.addr);
+		if (data.addr == 0)
+		    return (-ENOMEM);
+		return copy_to_user((void *)arg, &data, sizeof(data)) ? -EFAULT : 0;
+	    }
+
+	case PS2SDCTL_IOP_FREE:
+	    if (devc->iopmemlist == NULL)
+		return (-EINVAL);
+	    DPRINT(DBG_COMMAND, "ioctl(PS2SDCTL_IOP_FREE): 0x%lx...\n", arg);
+	    ps2iopmem_free(devc->iopmemlist, arg);
+	    return (0);
+
+#if 0 /* This function isn't implemented yet */
+	case PS2SDCTL_IOP_GET:
 	    break;
+#endif
+	case PS2SDCTL_IOP_PUT:
+	    {
+		ps2sd_voice_data data;
+		int count;
+	    
+		if (!(devc->flags & PS2SD_UNIT_COMMANDMODE) ||
+		    devc->iopmemlist == NULL)
+		    return (-EINVAL);
+		if (copy_from_user(&data, (char *)arg, sizeof(data)) ||
+		    !access_ok(VERIFY_READ, data.data, data.len))
+		    return (-EFAULT);
+
+		data.addr = ps2iopmem_getaddr(devc->iopmemlist,
+					      data.addr, data.len);
+
+		DPRINT(DBG_COMMAND,
+		       "ioctl(PS2SDCTL_IOP_PUT): %d bytes to 0x%08x\n",
+		       data.len, data.addr);
+		if (data.addr == 0)
+			return (-EFAULT);
+
+		res = ps2sif_lock_interruptible(ps2sd_mc.lock, "iop put");
+		if (res < 0)
+		    return (res);
+		count = 0;
+		data.len = ALIGN(data.len, 64);
+		while (count < data.len) {
+		    int n;
+		    ps2sif_dmadata_t dmacmd;
+
+		    /* copy from user space to kernel space */
+		    n = MIN(data.len - count, devc->dmabufsize);
+		    if (copy_from_user(devc->dmabuf, &data.data[count], n)) {
+			ps2sif_unlock(ps2sd_mc.lock);
+			return (count ? count : -EFAULT);
+		    }
+		    ps2sif_writebackdcache(devc->dmabuf, n);
+
+		    /* copy from kernel space to IOP */
+		    dmacmd.data = (u_int)devc->dmabuf;
+		    dmacmd.addr = (u_int)(data.addr + count);
+		    dmacmd.size = n;
+		    dmacmd.mode = 0;
+		    if ((res = ps2sd_iopdma_interruptible(&dmacmd, 1)) != 0)
+			return (count ? count : res);
+		    count += n;
+		}
+		ps2sif_unlock(ps2sd_mc.lock);
+		return (count);
+	    }
+
+	case PS2SDCTL_COMMAND_INIT:
+	    DPRINT(DBG_COMMAND, "ioctl(PS2SDCTL_COMMAND_INIT): ");
+	    if (!(devc->flags & PS2SD_UNIT_EXCLUSIVE) ||
+		(devc->flags & PS2SD_UNIT_COMMANDMODE)) {
+		DPRINTK(DBG_COMMAND, "error\n");
+		return (-EINVAL);
+	    }
+	    DPRINTK(DBG_COMMAND, "ok\n");
+	    /* enter command mode */
+	    for (i = 0; i < ps2sd_nunits; i++)
+		ps2sd_units[i].flags |= PS2SD_UNIT_COMMANDMODE;
+	    return (0);
+
+	case PS2SDCTL_COMMAND_KERNEL22:
+	case PS2SDCTL_COMMAND:
+	    {
+#define CHECKIOPADDR(a, h, s)do {     \
+    if (((a) = ps2iopmem_getaddr(devc->iopmemlist, (h), (s))) == 0) \
+return (-EFAULT);    \
+} while (0)
+#define CHECKIOPADDR_ALLOWNULL(a, h, s)do {    \
+    if ((h) != 0 &&    \
+((a) = ps2iopmem_getaddr(devc->iopmemlist, (h), (s))) == 0) \
+return (-EFAULT);    \
+} while (0)
+		ps2sd_command cmd;
+
+		if (!(devc->flags & PS2SD_UNIT_COMMANDMODE))
+		    return (-EINVAL);
+		if(copy_from_user(&cmd, (char *)arg, sizeof(cmd)))
+		    return (-EFAULT);
+
+		switch (cmd.command) {
+		case PS2SDCTL_COMMAND_WRITE:
+		case PS2SDCTL_COMMAND_WRITE2:		    
+		case PS2SDCTL_COMMAND_WRITE3:
+		case PS2SDCTL_COMMAND_READ:
+		case PS2SDCTL_COMMAND_OPEN1:
+		case PS2SDCTL_COMMAND_OPEN2:
+		case PS2SDCTL_COMMAND_OPEN3:
+		case PS2SDCTL_COMMAND_OPEN4:
+		    if (devc->iopmemlist == NULL)
+			return (-EINVAL);
+		}
+
+		switch (cmd.command) {
+		case PS2SDCTL_COMMAND_OPEN1:
+		    CHECKIOPADDR(cmd.args[0], cmd.args[0], 0);
+		    CHECKIOPADDR(cmd.args[1], cmd.args[1], 0);
+		    break;
+		case PS2SDCTL_COMMAND_WRITE:
+		case PS2SDCTL_COMMAND_WRITE3:
+		case PS2SDCTL_COMMAND_OPEN2:
+		    CHECKIOPADDR(cmd.args[0], cmd.args[0], 0);
+		    break;
+		case PS2SDCTL_COMMAND_READ:
+		case PS2SDCTL_COMMAND_OPEN3:
+		    CHECKIOPADDR(cmd.args[1], cmd.args[1], 0);
+		    break;
+		case PS2SDCTL_COMMAND_WRITE2:
+		case PS2SDCTL_COMMAND_OPEN4:
+		    CHECKIOPADDR_ALLOWNULL(cmd.args[1], cmd.args[1], 0);
+		    CHECKIOPADDR_ALLOWNULL(cmd.args[2], cmd.args[2], 0);
+		    break;
+		}
+		DPRINT(DBG_COMMAND, "command: %x %x %x %x %x\n", cmd.command,
+		       cmd.args[0], cmd.args[1], cmd.args[2], cmd.args[3]);
+		res = ps2sif_lock_interruptible(ps2sd_mc.lock, "command");
+		if (res < 0)
+		    return (res);
+		res = ps2sdcall_remote(&cmd.command, &cmd.result);
+		ps2sif_unlock(ps2sd_mc.lock);
+		DPRINT(DBG_COMMAND, "command: %x res=%d, 0x%x\n", cmd.command,
+		       res, cmd.result);
+	        if (res < 0)
+		    return (-EIO);
+                return copy_to_user((void *)arg, &cmd, sizeof(cmd)) ? -EFAULT : 0;
+	    }
+
+	case PS2SDCTL_COMMAND_END:
+	    DPRINT(DBG_COMMAND, "ioctl(PS2SDCTL_COMMAND_END)\n");
+	    return ps2sd_command_end(devc);
+
+	case PS2SDCTL_CHANGE_THPRI:
+	  {
+	        struct task_struct *tsk;
+		int priority = (int)arg;
+
+		DPRINT(DBG_COMMAND, "ioctl(PS2SDCTL_CHANGE_THPRI)\n");
+		lock_kernel();
+		if ((tsk = find_task_by_pid(ps2sd_mc.thread_id)) == NULL) {
+		     printk("ps2sd: sound thread doesn't exist.\n");
+		     unlock_kernel();
+		     return -1;
+		}
+		if (priority == 0) {
+		     tsk->rt_priority = 0;
+		     tsk->policy = SCHED_OTHER;
+		} else if (priority > 0) {
+		     tsk->rt_priority = priority;
+		     tsk->policy = SCHED_FIFO;
+		} else {
+		     unlock_kernel();
+		     return -EINVAL;
+		}
+		unlock_kernel();
+		return (0);
+	  }
+
 	}
 
 	return ps2sdmixer_do_ioctl(&ps2sd_mixers[0], cmd, arg);
@@ -882,25 +1094,32 @@ ps2sd_open(struct inode *inode, struct file *filp)
 	DPRINT(DBG_INFO, "open: core%d, dmastat=%s\n",
 	       devc->core, dmastatnames[devc->dmastat]);
 
+	spin_lock_irq(&ps2sd_mc.spinlock);
 	if (devc->flags & PS2SD_UNIT_EXCLUSIVE) {
 		for (i = 0; i < ps2sd_nunits; i++) {
-			if (ps2sd_units[i].flags & PS2SD_UNIT_OPENED)
+			if (ps2sd_units[i].flags & PS2SD_UNIT_OPENED) {
+				spin_unlock_irq(&ps2sd_mc.spinlock);
 				return -EBUSY;
+			}
 		}
 	} else {
-		if (devc->flags & PS2SD_UNIT_OPENED)
+		if (devc->flags & PS2SD_UNIT_OPENED) {
+			spin_unlock_irq(&ps2sd_mc.spinlock);
 			return -EBUSY;
+		}
 		for (i = 0; i < ps2sd_nunits; i++) {
 			if ((ps2sd_units[i].flags & PS2SD_UNIT_EXCLUSIVE) &&
-			    (ps2sd_units[i].flags & PS2SD_UNIT_OPENED))
+			    (ps2sd_units[i].flags & PS2SD_UNIT_OPENED)) {
+				spin_unlock_irq(&ps2sd_mc.spinlock);
 				return -EBUSY;
+			}
 		}
 	}
-
 	devc->flags = (devc->init_flags | PS2SD_UNIT_OPENED);
+	spin_unlock_irq(&ps2sd_mc.spinlock);
+
 	devc->total_output_bytes = 0;
 	filp->private_data = devc;
-	MOD_INC_USE_COUNT;
 
 	/*
 	 * set defaut format and fragment size
@@ -910,6 +1129,10 @@ ps2sd_open(struct inode *inode, struct file *filp)
 	devc->iopbufsize = ps2sd_iopbufsize;
 	set_format(devc, AFMT_MU_LAW, 8000, 0 /* monaural */, 1);
 	reset_buffer(devc);
+
+	/* initialize iopmem list (if any) */
+	if (devc->iopmemlist != NULL)
+		ps2iopmem_init(devc->iopmemlist);
 
 	return 0;
 }
@@ -923,8 +1146,17 @@ ps2sd_release(struct inode *inode, struct file *filp)
 	DPRINT(DBG_INFO, "close: core%d, dmastat=%s\n",
 	       devc->core, dmastatnames[devc->dmastat]);
 	sync_buffer(devc);
-	MOD_DEC_USE_COUNT;
+
+	if (devc->flags & PS2SD_UNIT_COMMANDMODE)
+		ps2sd_command_end(devc);
+
+	/* free iopmem (if any) */
+	if (devc->iopmemlist != NULL)
+		ps2iopmem_end(devc->iopmemlist);
+
+	spin_lock_irq(&ps2sd_mc.spinlock);
 	devc->flags &= ~PS2SD_UNIT_OPENED;
+	spin_unlock_irq(&ps2sd_mc.spinlock);
 
 	return 0;
 }
@@ -967,16 +1199,74 @@ ps2sd_lookup_mixer(int mixer)
 	return NULL;
 }
 
-int
+#ifdef PS2SD_USE_THREAD
+static int
+ps2sd_thread(void *arg)
+{
+	int status, i;
+
+	lock_kernel();
+	/* get rid of all our resources related to user space */
+	daemonize();
+	/* set our name */
+	sprintf(current->comm, "ps2sd thread");
+	unlock_kernel();
+
+	/* notify we are running */
+	complete(&ps2sd_mc.ack_comp);
+
+	while (1) {
+		if (down_interruptible(&ps2sd_mc.intr_sem))
+			goto out;
+		DPRINT(DBG_INTR, "DMA interrupt service thread\n");
+	  
+		spin_lock_irq(&ps2sd_mc.spinlock);
+		status = ps2sd_mc.intr_status;
+		ps2sd_mc.intr_status = 0;
+		spin_unlock_irq(&ps2sd_mc.spinlock);
+
+		for (i = 0; i < 32; i++)
+			if (status & (1 << i)) {
+				cli();
+				ps2sd_dmaintr(NULL, i);
+				sti();
+			}
+		DPRINT(DBG_INTR, "DMA interrupt service thread...sleep\n");
+	}
+
+ out:
+	DPRINT(DBG_INFO, "the thread is exiting...\n");
+
+	/* notify we are exiting */
+	complete(&ps2sd_mc.ack_comp);
+
+	return (0);
+}
+
+static int
+ps2sd_intr(void* argx, int dmach)
+{
+
+	spin_lock(&ps2sd_mc.spinlock);
+	ps2sd_mc.intr_status |= (1 << dmach);
+	spin_unlock(&ps2sd_mc.spinlock);
+	DPRINT(DBG_INTR, "DMA interrupt %d\n", dmach);
+	up(&ps2sd_mc.intr_sem);
+
+	return (0);
+}
+#endif /* PS2SD_USE_THREAD */
+
+static int
 ps2sd_dmaintr(void* argx, int dmach)
 {
+	int i;
 	struct ps2sd_unit_context *devc;
 	ps2sif_dmadata_t dmacmd;
 #ifdef PS2SD_DMA_ADDR_CHECK
 	unsigned int dmamode, maddr;
 #endif
 
-	DPRINT(DBG_INTR, "DMA interrupt %d\n", dmach);
 	if ((devc = ps2sd_lookup_by_dmach(dmach)) == NULL) {
 		DPRINT(DBG_DIAG, "ignore DMA interrupt %d\n", dmach);
 		return (0);
@@ -984,7 +1274,21 @@ ps2sd_dmaintr(void* argx, int dmach)
 	devc->total_output_bytes += devc->fg->size;
 	devc->intr_count++;
 
+#ifdef PS2SD_DEBUG
+	if (ps2sd_debug & DBG_INTR) {
+	    int delay;
+	    delay = getudelay(devc);
+	    devc->prevdmaintr = getcounter();
+	    DPRINT(DBG_INTR, "DMA interrupt %d (+%d usec)\n",
+		   dmach, delay);
+	} else
+#endif
+	devc->prevdmaintr = getcounter();
+	devc->prevdmaintrvalid = 1;
 	if (devc->dmastat == DMASTAT_STOP) {
+		if (devc->flags & PS2SD_UNIT_COMMANDMODE)
+			DPRINT(DBG_DIAG, "ignore DMA interrupt %d\n", dmach);
+			return (0);
 		/*
 		 * stray interrupt
 		 * try to stop the DMA again
@@ -1024,17 +1328,31 @@ ps2sd_dmaintr(void* argx, int dmach)
 		return (0);
 	}
 
-	if (devc->bg->dmaid != 0 &&
-	    0 <= ps2sif_dmastat(devc->bg->dmaid)) {
-		/* previous DMA operation does not finish */
-		DPRINT(DBG_DIAG, "DMA %d does not finish\n", devc->bg->dmaid);
-		/*
-		 * setdmastate() must always succeed because we are in
-		 * interrupt and no one interrupt us.
-		 */
-		setdmastate(devc, DMASTAT_RUNNING, DMASTAT_STOPPING,
-			    "previous DMA session is not completed");
-		goto stopdma;
+	if (devc->bg->dmaid != 0) {
+		if (0 <= ps2sif_dmastat(devc->bg->dmaid)) {
+			/* previous DMA operation does not finish */
+			DPRINT(DBG_DIAG, "DMA %d does not finish\n",
+			       devc->bg->dmaid);
+			/*
+			 * setdmastate() must always succeed because we are in
+			 * interrupt and no one interrupt us.
+			 */
+			setdmastate(devc, DMASTAT_RUNNING, DMASTAT_STOPPING,
+				    "previous DMA session is not completed");
+			goto stopdma;
+		} else {
+			/* previous DMA operation completed */
+			unsigned long flags;
+
+			spin_lock_irqsave(&devc->spinlock, flags);
+			devc->dmabufhead += devc->bg->size;
+			devc->dmabufhead %= devc->dmabufsize;
+			DPRINT(DBG_INTR | DBG_VERBOSE, "dmabufcount = %d-%d\n",
+			       devc->dmabufcount, devc->bg->size);
+			devc->dmabufcount -= devc->bg->size;
+			wake_up(&devc->write_wq);
+			spin_unlock_irqrestore(&devc->spinlock, flags);
+		}
 	}
 
 #ifdef PS2SD_DMA_ADDR_CHECK
@@ -1058,7 +1376,6 @@ ps2sd_dmaintr(void* argx, int dmach)
 				SWAP(devc->fg, devc->bg);
 			} else {
 		 		DPRINT(DBG_INTR, "phase error\n");
-printk(".");
 				devc->phaseerr++;
 			}
 		}
@@ -1073,7 +1390,7 @@ printk(".");
 		int n;
 
 		if (devc->dmabufunderflow == 0 &&
-		    devc->dmabufcount == 0)
+		    devc->dmabufcount < 0)
 			devc->dmabufunderflow = 1;
 
 		switch (devc->dmabufunderflow) {
@@ -1087,22 +1404,28 @@ printk(".");
 			DPRINT(DBG_INFO, "dma%d buffer underflow %d+%dbytes\n",
 			       devc->dmach, devc->dmabufcount, n);
 			memset(head, 0, n);
-#ifdef PS2SD_FADEINOUT
-			{
-			  int i, r;
-			  short *p = (short*)&devc->dmabuf[devc->dmabufhead];
-			  DPRINT(DBG_INFO, "dma%d: fade out\n", devc->dmach);
-			  for (i = 0; i < devc->dmabufcount; i++) {
-			    r = 0x10000 * i / (devc->dmabufcount / sizeof(struct ps2sd_sample));
-			    *p = (((*p * r) >> 16) & 0xffff);
-			    *p = (((*p * r) >> 16) & 0xffff);
-			    p++;
-			  }
-			  ps2sif_writebackdcache(&devc->dmabuf[devc->dmabufhead], BUFUNIT);
-	}
-#endif
-
 			ps2sif_writebackdcache(head, n);
+#ifdef PS2SD_FADEINOUT
+			if (BUFUNIT <= devc->dmabufcount) {
+			    int i, j;
+			    short *p;
+			    p = (short*)&devc->dmabuf[devc->dmabufhead +
+						      devc->dmabufcount -
+						      BUFUNIT];
+			    DPRINT(DBG_INFO, "dma%d: fade out %p~",
+				   devc->dmach, p);
+			    for (i = 0; i < 2; i++) {
+				for (j = INTRSIZE/sizeof(*p)-1; 0 <= j; j--) {
+				    int r = 0x10000 * j/(INTRSIZE/sizeof(*p));
+				    *p = (((*p * r) >> 16) & 0xffff);
+				    p++;
+				}
+			    }
+			    DPRINTK(DBG_INFO, "%p\n", p);
+			    ps2sif_writebackdcache(p - BUFUNIT/sizeof(*p),
+						   BUFUNIT);
+			}
+#endif
 			devc->dmabufunderflow = 1;
 			devc->dmabufcount = devc->bg->size;
 			break;
@@ -1143,27 +1466,28 @@ printk(".");
 	DPRINT(DBG_INTR | DBG_VERBOSE, "ps2sif_setdma(%x->%x  %d bytes) ",
 	       dmacmd.data, dmacmd.addr, dmacmd.size);
 
-	devc->bg->dmaid = ps2sif_setdma(&dmacmd, 1);
+	for (i = 0; i < 20; i++) {
+		if ((devc->bg->dmaid = ps2sif_setdma(&dmacmd, 1)) != 0)
+			break;
+		udelay(50);
+	}
+#ifdef PS2SD_DEBUG
+	if (i)
+		DPRINT(DBG_DIAG, "dmaintr: setdma() retry %d times\n", i);
+#endif
 	if (devc->bg->dmaid == 0) {
-		DPRINT(DBG_DIAG, "dmaintr: ps2sif_setdma() failed\n");
+		printk("dmaintr: ps2sif_setdma() failed\n");
+		setdmastate(devc, DMASTAT_RUNNING, DMASTAT_STOPPING,
+			    "setdma failed. (DMA queue might be full)");
 		goto stopdma;
 	}
 	DPRINTK(DBG_INTR | DBG_VERBOSE, "= %d\n", devc->bg->dmaid);
-
-	devc->dmabufhead += devc->bg->size;
-	devc->dmabufhead %= devc->dmabufsize;
-	DPRINT(DBG_INTR | DBG_VERBOSE, "dmabufcount = %d-%d\n",
-	       devc->dmabufcount, devc->bg->size);
-	devc->dmabufcount -= devc->bg->size;
-	wake_up_interruptible(&devc->waitq);
 	
 	return 0;
 
  stopdma:
 	/* mute */
-	ps2sdcall_set_reg(SB_SOUND_REG_MMIX(devc->core),
-			  ~(SD_MMIX_MINEL | SD_MMIX_MINER |
-			    SD_MMIX_MINL | SD_MMIX_MINR));
+	ps2sd_mute(devc);
 
 	/*
 	 * get the lock and invoke stop sequence
@@ -1191,46 +1515,39 @@ ps2sd_attach_unit(struct ps2sd_unit_context *devc, int core, int dmach,
 
 	devc->init = 0;
 
-	/* register device */
-	devc->dsp = register_sound_dsp(&ps2sd_dsp_fops, -1);
-	if (devc->dsp < 0) {
-		printk(KERN_ERR "ps2sd: Can't install sound device\n");
-	}
-	DPRINT(DBG_INFO, "core%d: register_sound_dsp() = %d\n",
-	       core, devc->dsp);
-	devc->init |= INIT_REGDEV;
-
-	
 	devc->flags = devc->init_flags = init_flags;
 	devc->core = core;
 	devc->dmach = dmach;
-
+	devc->dmabuf = NULL;
+	devc->cnvbuf = NULL;
+	devc->intbuf = NULL;
+	devc->iopbuf = 0;
+	init_waitqueue_head(&devc->write_wq);
+	init_waitqueue_head(&devc->dmastat_wq);
+	spin_lock_init(&devc->spinlock);
+	devc->dmastat = DMASTAT_STOP;
+	ps2sif_lockqueueinit(&devc->lockq);
 #ifdef PS2SD_DEBUG_DMA
 	if (devc->dmabufsize < PS2SD_DEBUG_DMA_BUFSIZE)
 		devc->dmabufsize = PS2SD_DEBUG_DMA_BUFSIZE;
 	if (devc->iopbufsize < PS2SD_DEBUG_IOP_BUFSIZE)
 		devc->iopbufsize = PS2SD_DEBUG_IOP_BUFSIZE;
 #endif
-	devc->dmabuf = NULL;
-	devc->cnvbuf = NULL;
-	devc->intbuf = NULL;
-	devc->iopbuf = 0;
-	init_waitqueue(&devc->waitq);
-	spin_lock_init(devc->spinlock);
-	devc->dmastat = DMASTAT_STOP;
-	ps2sif_lockqueueinit(&devc->lockq);
 
 	/* initialize timer */
 	init_timer(&devc->timer);
 	devc->timer.function = ps2sd_timer;
 	devc->timer.data = (long)devc;
-	devc->init |= INIT_TIMER;
+	devc->init |= PS2SD_INIT_TIMER;
 
 	/* set format, sampling rate and stereo  */
 	set_format(devc, SPU2FMT, SPU2SPEED, 1, 1);
 
 	/* never fail to get the lock */
-	while (ps2sif_lock(ps2sd_mc.lock, "attach unit") < 0);
+	ps2sif_lock(ps2sd_mc.lock, "attach unit");
+
+	if(init_flags & PS2SD_UNIT_NOPCM)
+		goto allocated;
 
 	/*
 	 * allocate DMA buffer
@@ -1259,11 +1576,10 @@ ps2sd_attach_unit(struct ps2sd_unit_context *devc, int core, int dmach,
 	dmacmd.mode = 0;
 
 	DPRINT(DBG_INFO, "clear IOP buffer\n");
-	DPRINT(DBG_INFO, "sif_setdma(%x->%x  %d bytes)\n", 
+	DPRINT(DBG_INFO, "sd_iopdma(%x->%x  %d bytes)\n", 
 	       dmacmd.data, dmacmd.addr, dmacmd.size);
 	ps2sif_writebackdcache(devc->dmabuf, dmacmd.size);
-	while (ps2sif_setdma(&dmacmd, 1) == 0)
-		;
+	ps2sd_iopdma(&dmacmd, 1);
 	DPRINTK(DBG_INFO, "done\n");
 
 	/*
@@ -1275,27 +1591,11 @@ ps2sd_attach_unit(struct ps2sd_unit_context *devc, int core, int dmach,
 	dmacmd.mode = 0;
 
 	DPRINT(DBG_INFO, "clear IOP ZERO buffer\n");
-	DPRINT(DBG_INFO, "sif_setdma(%x->%x  %d bytes)\n", 
+	DPRINT(DBG_INFO, "sd_iopdma(%x->%x  %d bytes)\n", 
 	       dmacmd.data, dmacmd.addr, dmacmd.size);
 	ps2sif_writebackdcache(devc->dmabuf, dmacmd.size);
-	while (ps2sif_setdma(&dmacmd, 1) == 0)
-			;
+	ps2sd_iopdma(&dmacmd, 1);
 	DPRINTK(DBG_INFO, "done\n");
-
-	/*
-	 * clear PCM buffer
-	 */
-	res = ps2sdcall_trans(devc->core,
-			      SD_TRANS_MODE_WRITE|
-			      SD_BLOCK_MEM_DRY|
-			      SD_BLOCK_ONESHOT,
-			      (u_int)ps2sd_mc.iopzero, PS2SD_SPU2PCMBUFSIZE, 0,
-			      &resiop);
-	DPRINT(DBG_DIAG,
-	       "core%d: clear PCM buffer %p res=%d resiop=%d\n", 
-	       devc->core, ps2sd_mc.iopzero, res, resiop);
-	if (res < 0)
-		goto unlock_and_return;
 
 	while(1) {
 	  int i;
@@ -1311,10 +1611,27 @@ ps2sd_attach_unit(struct ps2sd_unit_context *devc, int core, int dmach,
 	  }
 	}
 
+ allocated:
+	/*
+	 * clear PCM buffer
+	 */
+	res = ps2sdcall_trans(devc->core,
+			      SD_TRANS_MODE_WRITE|
+			      SD_BLOCK_MEM_DRY|
+			      SD_BLOCK_ONESHOT,
+			      ps2sd_units[0].iopbuf,
+			      MIN(ps2sd_max_iopbufsize, 4096), 0, &resiop);
+	DPRINT(DBG_DIAG,
+	       "core%d: clear PCM buffer %lx %dbytes res=%d resiop=%d\n", 
+	       devc->core, ps2sd_units[0].iopbuf,
+	       MIN(ps2sd_max_iopbufsize, 4096), res, resiop);
+	if (res < 0)
+		goto unlock_and_return;
+
 	/*
 	 * install DMA callback routine
 	 */
-	res = ps2sdcall_trans_callback(dmach, ps2sd_dmaintr, NULL,
+	res = ps2sdcall_trans_callback(dmach, ps2sd_intr, NULL,
 				       NULL, NULL, &resiop);
 	DPRINT(DBG_INFO, "core%d: ps2sdcall_trans_callback res=%d resiop=%x\n",
 	       core, res, resiop);
@@ -1322,12 +1639,23 @@ ps2sd_attach_unit(struct ps2sd_unit_context *devc, int core, int dmach,
 		printk(KERN_CRIT "ps2sd: SetTransCallback failed\n");
 		goto unlock_and_return;
 	}
-	devc->init |= INIT_DMACALLBACK;
+	devc->init |= PS2SD_INIT_DMACALLBACK;
 
- allocated:
+	/*
+	 * register device
+	 */
+	devc->dsp = register_sound_dsp(&ps2sd_dsp_fops, -1);
+	if (devc->dsp < 0) {
+		printk(KERN_ERR "ps2sd: Can't install sound device\n");
+	}
+	DPRINT(DBG_INFO, "core%d: register_sound_dsp() = %d\n",
+	       core, devc->dsp);
+	devc->init |= PS2SD_INIT_REGDEV;
+	
 	/*
 	 * initialize mixer stuff
 	 */
+	ps2sd_mute(devc);
 	devc->mixer_main.scale = 0x3fff;
 	devc->mixer_main.volr = 0;
 	devc->mixer_main.voll = 0;
@@ -1363,32 +1691,32 @@ ps2sd_detach_unit(struct ps2sd_unit_context *devc)
 	int res, resiop;
 
 	/*
-	 * delete timer
-	 */
-	if (devc->init & INIT_TIMER)
-		del_timer(&devc->timer);
-	devc->init &= ~INIT_TIMER;
-
-	/*
 	 * unregister device entry
 	 */
-	if (devc->init & INIT_REGDEV)
+	if (devc->init & PS2SD_INIT_REGDEV)
 		unregister_sound_dsp(devc->dsp);
-	devc->init &= ~INIT_REGDEV;
+	devc->init &= ~PS2SD_INIT_REGDEV;
+
+	/*
+	 * delete timer
+	 */
+	if (devc->init & PS2SD_INIT_TIMER)
+		del_timer(&devc->timer);
+	devc->init &= ~PS2SD_INIT_TIMER;
 
 	/*
 	 * uninstall DMA callback routine
 	 */
-	if (devc->init & INIT_DMACALLBACK) {
+	if (devc->init & PS2SD_INIT_DMACALLBACK) {
 		/* never fail to get the lock */
-		while (ps2sif_lock(ps2sd_mc.lock, "detach unit") < 0);
+		ps2sif_lock(ps2sd_mc.lock, "detach unit");
 		res = ps2sdcall_trans_callback(devc->dmach, NULL, NULL,
 					       NULL, NULL, &resiop);
 		ps2sif_unlock(ps2sd_mc.lock);
 		if (res < 0)
 			printk(KERN_CRIT "ps2sd: SetTransCallback failed\n");
 	}
-	devc->init &= ~INIT_DMACALLBACK;
+	devc->init &= ~PS2SD_INIT_DMACALLBACK;
 
 	/*
 	 * free buffers
@@ -1416,8 +1744,9 @@ alloc_buffer(struct ps2sd_unit_context *devc)
 
 	if ((res = free_buffer(devc)) < 0) return res;
 
-	devc->init |= INIT_BUFFERALLOC;
-	if ((res < ps2sif_lock(ps2sd_mc.lock, "alloc buffer")) < 0)
+	devc->init |= PS2SD_INIT_BUFFERALLOC;
+	res = ps2sif_lock_interruptible(ps2sd_mc.lock, "alloc buffer");
+	if (res < 0)
 		return res;
 
 	/*
@@ -1589,10 +1918,9 @@ set_format(struct ps2sd_unit_context *devc, int format, int speed, int stereo, i
 	/*
 	 * translation paramaters
 	 */
-	if ((format == SPU2FMT && speed == SPU2SPEED && stereo) ||
-	    (devc->flags & PS2SD_UNIT_MEMIN32)) {
+	if (format == SPU2FMT && speed == SPU2SPEED && stereo) {
+		devc->samplesize = 4;
 		devc->noconversion = 1;
-		devc->samplesize = (devc->flags & PS2SD_UNIT_MEMIN32) ? 8 : 4;
 		formatname = "SPU2 native";
 	} else {
 		devc->noconversion = 0;
@@ -1668,11 +1996,11 @@ set_format(struct ps2sd_unit_context *devc, int format, int speed, int stereo, i
 		DPRINT(DBG_INFO, "fragment  req=%dx%d  set=%dx%d\n",
 		       devc->requested_fragsize, devc->requested_maxfrags,
 		       dest_to_src_bytes(devc, fragsize), maxfrags);
-		spin_lock_irqsave(&devc->lock, flags);
+		spin_lock_irqsave(&devc->spinlock, flags);
 		devc->iopbufsize = fragsize * 2;
 		devc->dmabufsize = fragsize * maxfrags;
 		reset_buffer(devc);
-		spin_unlock_irqrestore(&devc->lock, flags);
+		spin_unlock_irqrestore(&devc->spinlock, flags);
 	}
 
 	DPRINT(DBG_INFO,
@@ -1719,11 +2047,11 @@ static int
 free_buffer(struct ps2sd_unit_context *devc)
 {
 
-	if (!(devc->init & INIT_BUFFERALLOC))
+	if (!(devc->init & PS2SD_INIT_BUFFERALLOC))
 		return (0);
 
 	/* never fail to get the lock */
-	while (ps2sif_lock(ps2sd_mc.lock, "free buffer") < 0);
+	ps2sif_lock(ps2sd_mc.lock, "free buffer");
 
 	if (devc->iopbuf != 0) {
 		ps2sif_freeiopheap((void*)devc->iopbuf);
@@ -1751,9 +2079,66 @@ free_buffer(struct ps2sd_unit_context *devc)
 		       devc->core,  INTBUFSIZE, devc->intbuf);
 		devc->intbuf = NULL;
 	}
-	devc->init &= ~INIT_BUFFERALLOC;
+	devc->init &= ~PS2SD_INIT_BUFFERALLOC;
 
 	return (0);
+}
+
+static void
+ps2sd_setup(void)
+{
+	DPRINT(DBG_VERBOSE, "initialize\n");
+
+	/* XXX, nothing to do... */
+}
+
+static int
+ps2sd_command_end(struct ps2sd_unit_context *devc)
+{
+	int i, res;
+	ps2sd_command cmd;
+
+	DPRINT(DBG_COMMAND, "ps2sd_command_end: ");
+	if (!(devc->flags & PS2SD_UNIT_COMMANDMODE)) {
+		DPRINTK(DBG_COMMAND, "not in command mode\n");
+		return (-EINVAL);
+	}
+	DPRINTK(DBG_COMMAND, "exit command mode\n");
+	DPRINT(DBG_COMMAND, "call PS2SDCTL_COMMAND_QUIT\n");
+	res = ps2sif_lock_interruptible(ps2sd_mc.lock, "command_end");
+	if (res < 0)
+		return (-EBUSY);
+	cmd.command = PS2SDCTL_COMMAND_QUIT;
+	res = ps2sdcall_remote(&cmd.command, &cmd.result);
+	DPRINT(DBG_COMMAND, "command: %x res=%d, 0x%x\n", cmd.command,
+	       res, cmd.result);
+	cmd.command = PS2SDCTL_COMMAND_QUIT2;
+	res = ps2sdcall_remote(&cmd.command, &cmd.result);
+	DPRINT(DBG_COMMAND, "command: %x res=%d, 0x%x\n", cmd.command,
+	       res, cmd.result);
+	ps2sif_unlock(ps2sd_mc.lock);
+	ps2sd_setup(); /* reset all settings */
+	/* leave command mode */
+	for (i = 0; i < ps2sd_nunits; i++)
+	    ps2sd_units[i].flags &= ~PS2SD_UNIT_COMMANDMODE;
+	return (0);
+}
+
+static void
+ps2sd_mute(struct ps2sd_unit_context *devc)
+{
+	DPRINT(DBG_VERBOSE, "core%d: MMIX output off\n", devc->core);
+	ps2sdcall_set_reg(SB_SOUND_REG_MMIX(devc->core),
+			  ~(SD_MMIX_MINEL | SD_MMIX_MINER |
+			    SD_MMIX_MINL | SD_MMIX_MINR));
+}
+
+static void
+ps2sd_unmute(struct ps2sd_unit_context *devc)
+{
+	DPRINT(DBG_VERBOSE, "core%d: MMIX output on\n", devc->core);
+	ps2sdcall_set_reg(SB_SOUND_REG_MMIX(devc->core),
+			  ~( SD_MMIX_MINEL | SD_MMIX_MINER ));
 }
 
 static int
@@ -1767,8 +2152,8 @@ start(struct ps2sd_unit_context *devc)
 		return (0);
 
 	CHECKPOINT("start getting lock");
-	res = ps2sif_lock(ps2sd_mc.lock,
-			  devc->dmach?"start dma1" : "start dma0");
+	res = ps2sif_lock_interruptible(ps2sd_mc.lock,
+				devc->dmach?"start dma1" : "start dma0");
 	if (res < 0) {
 		setdmastate(devc, DMASTAT_START, DMASTAT_STOP,
 			    "can't get lock");
@@ -1790,24 +2175,31 @@ start(struct ps2sd_unit_context *devc)
 	/*
 	 * transfer first data fragment
 	 */
-	spin_lock_irqsave(&devc->lock, flags);
-	devc->bg->dmaid = 0;
+	spin_lock_irqsave(&devc->spinlock, flags);
 	CHECKPOINT("start fill IOP");
 #ifdef PS2SD_FADEINOUT
 	{
-	  int i;
-	  short *p = (short*)&devc->dmabuf[devc->dmabufhead];
-	  DPRINT(DBG_INFO, "dma%d: fade in\n", devc->dmach);
-	  for (i = 0; i < 0x10000;
-	       i += 0x10000 / (BUFUNIT / sizeof(struct ps2sd_sample))) {
-	    *p = (((*p * i) >> 16) & 0xffff);
-	    *p = (((*p * i) >> 16) & 0xffff);
-	    p++;
-	  }
-	  ps2sif_writebackdcache(&devc->dmabuf[devc->dmabufhead], BUFUNIT);
+	    int i, j;
+	    short *p = (short*)&devc->dmabuf[devc->dmabufhead];
+	    DPRINT(DBG_INFO, "dma%d: fade in\n", devc->dmach);
+	    for (i = 0; i < 2; i++) {
+		for (j = 0; j < INTRSIZE / sizeof(*p); j++) {
+		    int r = 0x10000 * j / (INTRSIZE / sizeof(*p));
+		    *p = (((*p * r) >> 16) & 0xffff);
+		    p++;
+		}
+	    }
+	    ps2sif_writebackdcache(&devc->dmabuf[devc->dmabufhead], BUFUNIT);
 	}
 #endif
+	devc->bg->dmaid = 0;
 	ps2sd_dmaintr(NULL, devc->dmach);
+	devc->bg->dmaid = 0;
+	devc->dmabufhead += devc->bg->size;
+	devc->dmabufhead %= devc->dmabufsize;
+	devc->dmabufcount -= devc->bg->size;
+	ps2sd_dmaintr(NULL, devc->dmach);
+	devc->prevdmaintrvalid = 0;
 	spin_unlock_irqrestore(&devc->spinlock, flags);
 
 	/*
@@ -1815,10 +2207,8 @@ start(struct ps2sd_unit_context *devc)
 	 */
 	devc->phaseerr = 0;
 	CHECKPOINT("start DMA");
-	if(devc->flags & PS2SD_UNIT_MEMIN32)
-		dmamode = SD_BLOCK_M32|SD_BLOCK_M32A;
-	else
-		dmamode = 0;
+	dmamode = 0;
+
 	res = ps2sdcall_trans(devc->dmach | dmamode,
 			    SD_TRANS_MODE_WRITE|SD_BLOCK_MEM_DRY|SD_BLOCK_LOOP,
 			    devc->iopbuf, devc->iopbufsize, 0, &resiop);
@@ -1854,10 +2244,7 @@ start(struct ps2sd_unit_context *devc)
 	 */
 	/* un-mute */
 	CHECKPOINT("start set_reg");
-	res = ps2sdcall_set_reg(SB_SOUND_REG_MMIX(devc->core),
-				~( SD_MMIX_MINEL | SD_MMIX_MINER ));
-	DPRINT(DBG_VERBOSE, "core%d: MMIX output on, res=%d resiop=%d\n",
-	       devc->core, res, resiop);
+	ps2sd_unmute(devc);
 
 	CHECKPOINT("start unlock 4");
 	ps2sif_unlock(ps2sd_mc.lock);
@@ -1877,14 +2264,21 @@ stop(struct ps2sd_unit_context *devc)
 static int
 wait_dma_stop(struct ps2sd_unit_context *devc)
 {
-	int res = 0;
+	int res, rest;
 	unsigned long flags;
+	DECLARE_WAITQUEUE(wait, current);
 
-	spin_lock_irqsave(&devc->lock, flags);
+	spin_lock_irqsave(&devc->spinlock, flags);
+	add_wait_queue(&devc->dmastat_wq, &wait);
 	CHECKPOINT("stop 0");
+	res = 0; /* succeed */
 	while (devc->dmastat != DMASTAT_STOP) {
 		CHECKPOINT("stop sleep");
-		if (interruptible_sleep_on_timeout(&devc->waitq, HZ) == 0) {
+		set_current_state(TASK_UNINTERRUPTIBLE);
+		spin_unlock_irq(&devc->spinlock);
+		rest = schedule_timeout(HZ);
+		spin_lock_irq(&devc->spinlock);
+		if (rest == 0) {
 			/*
 			 * timeout, failed to stop DMA.
 			 * DMA might be hunging up...
@@ -1893,18 +2287,23 @@ wait_dma_stop(struct ps2sd_unit_context *devc)
 			       devc->dmach);
 			setdmastate(devc, devc->dmastat, DMASTAT_ERROR,
 				    "stop DMA, timeout");
-			wake_up_interruptible(&devc->waitq);
-			res = -1;
 			CHECKPOINT("stop timeout");
+			res = -EBUSY;
 			break;
 		}
 		if (signal_pending(current)) {
-			spin_unlock_irqrestore(&devc->spinlock, flags);
 			CHECKPOINT("stop interrupted");
-			return -ERESTARTSYS;
+			res = -ERESTARTSYS;
+			break;
 		}
 	}
+	remove_wait_queue(&devc->dmastat_wq, &wait);
 	spin_unlock_irqrestore(&devc->spinlock, flags);
+
+#ifdef PS2SD_DEBUG
+	if (ps2sd_debug & DBG_FLUSHONSTOP)
+		debuglog_flush(NULL);
+#endif
 
 	CHECKPOINT("stop end");
 	return res;
@@ -1917,6 +2316,7 @@ stop_sequence0(void* arg)
 	struct ps2sd_unit_context *devc;
 	static struct sbr_common_arg carg;
 	static struct sbr_sound_trans_arg dmaarg;
+	unsigned long flags;
 	int res;
 
 	devc = arg;
@@ -1930,8 +2330,10 @@ stop_sequence0(void* arg)
 		return (0);
 	}
 
+	spin_lock_irqsave(&devc->spinlock, flags);
 	reset_buffer(devc);
-	wake_up_interruptible(&devc->waitq);
+	wake_up(&devc->write_wq);
+	spin_unlock_irqrestore(&devc->spinlock, flags);
 
 	ps2sd_mc.lock_owner = devc;
 
@@ -1946,7 +2348,6 @@ stop_sequence0(void* arg)
 		ps2sif_lowlevel_unlock(ps2sd_mc.lock, &devc->lockq);
 		setdmastate(devc, DMASTAT_CANCEL, DMASTAT_ERROR,
 			    "stop sequence 0, can't stop DMA");
-		wake_up_interruptible(&devc->waitq);
 	}
 
 	return (0);
@@ -1976,7 +2377,6 @@ stop_sequence(void* arg)
 					  SD_MMIX_MINL | SD_MMIX_MINR));
 		setdmastate(devc, DMASTAT_CANCEL, DMASTAT_STOP,
 			    "stop sequence");
-		wake_up_interruptible(&devc->waitq);
 		ps2sif_lowlevel_unlock(ps2sd_mc.lock, &devc->lockq);
 		break;
 	case DMASTAT_CLEAR:
@@ -1988,13 +2388,11 @@ stop_sequence(void* arg)
 			       "clear RPC timeout\n");
 		setdmastate(devc, DMASTAT_CLEAR, DMASTAT_STOP,
 			    "stop sequence");
-		wake_up_interruptible(&devc->waitq);
 		ps2sif_lowlevel_unlock(ps2sd_mc.lock, &devc->lockq);
 		break;
 	default:
 		setdmastate(devc, DMASTAT_CLEAR, DMASTAT_STOP,
 			    "stop sequence, state error");
-		wake_up_interruptible(&devc->waitq);
 		ps2sif_lowlevel_unlock(ps2sd_mc.lock, &devc->lockq);
 		break;
 	}
@@ -2008,7 +2406,8 @@ reset_error(struct ps2sd_unit_context *devc)
 	/*
 	 * get the lock
 	 */
-	if ((res = ps2sif_lock(ps2sd_mc.lock, "reset error")) < 0) {
+	res = ps2sif_lock_interruptible(ps2sd_mc.lock, "reset error");
+	if (res < 0) {
 		DPRINT(DBG_INFO,
 		       "reset_error(): can't get the lock(interrupted)\n");
 		return (res);
@@ -2101,31 +2500,58 @@ ps2sd_debug_proc(int c)
 }
 #endif /* CONFIG_T10000_DEBUG_HOOK */
 
-static int
-ps2sd_init()
+#ifdef PS2SD_DEBUG
+static void
+ps2sd_print_debug_flags(void)
 {
-	int i, resiop;
-
-#ifdef PS2SD_SUPPORT_MEMIN32
-	printk("PlayStation 2 Sound driver with 32bit DMA support\n");
-#else
-	printk("PlayStation 2 Sound driver\n");
+	printk(KERN_CRIT "bits for ps2sd_debug:\n");
+	printk(KERN_CRIT "%13s: %08x\n", "verbose",	DBG_VERBOSE);
+	printk(KERN_CRIT "%13s: %08x\n", "information",	DBG_INFO);
+	printk(KERN_CRIT "%13s: %08x\n", "interrupt",	DBG_INTR);
+	printk(KERN_CRIT "%13s: %08x\n", "diagnostic",	DBG_DIAG);
+	printk(KERN_CRIT "%13s: %08x\n", "write",	DBG_WRITE);
+	printk(KERN_CRIT "%13s: %08x\n", "mixer",	DBG_MIXER);
+	printk(KERN_CRIT "%13s: %08x\n", "ioctl",	DBG_IOCTL);
+	printk(KERN_CRIT "%13s: %08x\n", "dma stat",	DBG_DMASTAT);
+	printk(KERN_CRIT "%13s: %08x\n", "trace",	DBG_TRACE);
+	printk(KERN_CRIT "%13s: %08x\n", "RPC",		DBG_RPC);
+	printk(KERN_CRIT "%13s: %08x\n", "RPC server",	DBG_RPCSVC);
+	printk(KERN_CRIT "%13s: %08x\n", "command mode",DBG_COMMAND);
+	printk(KERN_CRIT "%13s: %08x\n", "flush on stop",DBG_FLUSHONSTOP);
+	printk(KERN_CRIT "%13s: %08x\n", "through",	DBG_THROUGH);
+}
 #endif
 
+static int __init
+ps2sd_init(void)
+{
+	int i, res, resiop;
+
+	printk("PlayStation 2 Sound driver");
+	printk("\n");
+
 	ps2sd_mc.init = 0;
+	ps2sd_mc.iopzero = 0;
 	ps2sd_normal_debug = ps2sd_debug;
+	spin_lock_init(&ps2sd_mc.spinlock);
+
+#ifdef PS2SD_DEBUG
+	if (ps2sd_debug == -1) {
+		ps2sd_print_debug_flags();
+		goto error_out;
+	}
+#endif
 
 	if ((ps2sd_mc.lock = ps2sif_getlock(PS2LOCK_SOUND)) == NULL) {
 		printk(KERN_ERR "ps2sd: Can't get lock\n");
-		return -EINVAL;
+		goto error_out;
 	}
-	ps2sd_mc.iopzero = 0;
 
 	/* allocate zero buffer on IOP */
 	ps2sd_mc.iopzero = ps2sif_allociopheap(PS2SD_SPU2PCMBUFSIZE);
 	if(ps2sd_mc.iopzero == 0) {
 		printk(KERN_ERR "ps2sd: can't alloc iop heap\n");
-		return -EIO;
+		goto error_out;
 	}
 	DPRINT(DBG_INFO, "allocate %d bytes on IOP 0x%p\n",
 	       PS2SD_SPU2PCMBUFSIZE, ps2sd_mc.iopzero);
@@ -2148,28 +2574,69 @@ ps2sd_init()
 	DPRINT(DBG_INFO, "dmabufsize %3dKB (max %3dKB)\n",
 	       ps2sd_dmabufsize / 1024, ps2sd_max_dmabufsize / 1024);
 
-	if (ps2sdcall_init(SB_SOUND_INIT_COLD, &resiop) < 0 || resiop < 0)
-		return -EIO;
-	ps2sd_mc.init |= INIT_IOP;
+	/* get lock */
+	res = ps2sif_lock_interruptible(ps2sd_mc.lock, "sd init");
+	if (res < 0)
+		goto error_out;
+
+	/* XXX, suppress output before init */
+	ps2sdcall_set_reg(SB_SOUND_REG_MVOLR(1), 0);
+	ps2sdcall_set_reg(SB_SOUND_REG_MVOLL(1), 0);
+
+	if (ps2sdcall_init(SB_SOUND_INIT_COLD, &resiop) < 0 || resiop < 0) {
+		ps2sif_unlock(ps2sd_mc.lock);
+		goto error_out;
+	}
+	ps2sd_mc.init |= PS2SD_INIT_IOP;
+
+	/* setup SPU2 registers */
+	ps2sd_setup();
 
 	/* setup SPDIF */
-	ps2sdcall_set_coreattr(SB_SOUND_CA_SPDIF_MODE,
-			       SD_SPDIF_OUT_PCM |
-			       SD_SPDIF_COPY_PROHIBIT |
-			       SD_SPDIF_MEDIA_CD);
+	if (ps2_bootinfo->sysconf.spdif == 0) {
+		DPRINT(DBG_INFO, "SPDIF output on\n");
+		ps2sdcall_set_coreattr(SB_SOUND_CA_SPDIF_MODE,
+				       SD_SPDIF_OUT_PCM |
+				       SD_SPDIF_COPY_PROHIBIT |
+				       SD_SPDIF_MEDIA_CD);
+	} else {
+		DPRINT(DBG_INFO, "SPDIF output off\n");
+		ps2sdcall_set_coreattr(SB_SOUND_CA_SPDIF_MODE,
+				       SD_SPDIF_OUT_OFF);
+	}
 
-	ps2sd_mc.init |= INIT_UNIT;
-	if (ps2sd_attach_unit(&ps2sd_units[0], 0, 0, &ps2sd_mixers[0], 0) < 0)
-		return -EIO;
+	/* release lock */
+	ps2sif_unlock(ps2sd_mc.lock);
 
-	if (ps2sd_attach_unit(&ps2sd_units[1], 1, 1, &ps2sd_mixers[0], 0) < 0)
-		return -EIO;
+	ps2sd_mc.init |= PS2SD_INIT_UNIT;
+	if (ps2sd_attach_unit(&ps2sd_units[0], 0, 0, &ps2sd_mixers[0],
+			      UNIT0_FLAGS) < 0)
+		goto error_out;
 
-#ifdef PS2SD_SUPPORT_MEMIN32
+	if (ps2sd_attach_unit(&ps2sd_units[1], 1, 1, &ps2sd_mixers[0],
+			      UNIT1_FLAGS) < 0)
+		goto error_out;
+
 	if (ps2sd_attach_unit(&ps2sd_units[2], 1, 1, &ps2sd_mixers[0],
-			      PS2SD_UNIT_MEMIN32 | PS2SD_UNIT_EXCLUSIVE) < 0)
-		return -EIO;
-#endif
+			      UNIT2_FLAGS) < 0)
+		goto error_out;
+	ps2sd_units[2].iopmemlist = &ps2sd_unit2_iopmemlist;
+
+#ifdef PS2SD_USE_THREAD
+	/*
+	 * start interrupt service thread
+	 */
+	init_MUTEX_LOCKED(&ps2sd_mc.intr_sem);
+	init_completion(&ps2sd_mc.ack_comp);
+	ps2sd_mc.thread_id = kernel_thread(ps2sd_thread, NULL, CLONE_VM);
+	if (ps2sd_mc.thread_id < 0) {
+		printk(KERN_ERR "ps2sd: can't start thread\n");
+		goto error_out;
+	}
+	/* wait for the thread to start */
+	wait_for_completion(&ps2sd_mc.ack_comp);
+	ps2sd_mc.init |= PS2SD_INIT_THREAD;
+#endif 
 
 	/* initialize mixer device */
 	mixer_dummy_channel.regr = -1;
@@ -2196,6 +2663,7 @@ ps2sd_init()
 	ps2sd_units[0].mixer_pcm.name = "pcm";
 	ps2sd_units[1].mixer_main.name = "master volume";
 	ps2sd_units[1].mixer_pcm.name = "alternate pcm";
+	ps2sd_units[1].mixer_extrn.name = "core0->core1";
 
 	ps2sdmixer_setvol(&mixer_dummy_channel, 50, 50);
 	ps2sdmixer_setvol(&ps2sd_units[0].mixer_main, 100, 100);
@@ -2214,7 +2682,7 @@ ps2sd_init()
 	}
 	DPRINT(DBG_INFO, "register_sound_mixer() = %d\n",
 	       ps2sd_mixers[0].mixer);
-	ps2sd_mc.init |= INIT_REGMIXERDEV;
+	ps2sd_mc.init |= PS2SD_INIT_REGMIXERDEV;
 
 #ifdef CONFIG_T10000_DEBUG_HOOK
 	if (ps2sd_debug_hook) {
@@ -2227,14 +2695,21 @@ ps2sd_init()
 #endif
 
 	return 0;
+
+ error_out:
+	printk("ps2sd: init failed\n");
+	ps2sd_cleanup();
+
+	return -1;
 }
 
-static void
-ps2sd_cleanup()
+void
+ps2sd_cleanup(void)
 {
 	int i, resiop;
 
-	ps2sif_lock(ps2sd_mc.lock, "cleanup");
+	if (ps2sd_mc.lock)
+		ps2sif_lock(ps2sd_mc.lock, "cleanup");
 
 	if (ps2sd_mc.iopzero != NULL) {
 		ps2sif_freeiopheap(ps2sd_mc.iopzero);
@@ -2243,18 +2718,31 @@ ps2sd_cleanup()
 		ps2sd_mc.iopzero = 0;
 	}
 
-	if (ps2sd_mc.init & INIT_UNIT)
+#ifdef PS2SD_USE_THREAD
+	/*
+	 * stop thread
+	 */
+	if (ps2sd_mc.init & PS2SD_INIT_THREAD) {
+		DPRINT(DBG_VERBOSE, "stop thread %d\n", ps2sd_mc.thread_id);
+		kill_proc(ps2sd_mc.thread_id, SIGKILL, 1);
+		/* wait for the thread to exit */
+		wait_for_completion(&ps2sd_mc.ack_comp);
+	}
+	ps2sd_mc.init &= ~PS2SD_INIT_THREAD;
+#endif
+
+	if (ps2sd_mc.init & PS2SD_INIT_UNIT)
 		for (i = 0; i < ps2sd_nunits; i++)
 		       	ps2sd_detach_unit(&ps2sd_units[i]);
-	ps2sd_mc.init &= ~INIT_UNIT;
+	ps2sd_mc.init &= ~PS2SD_INIT_UNIT;
 
-	if (ps2sd_mc.init & INIT_REGMIXERDEV)
+	if (ps2sd_mc.init & PS2SD_INIT_REGMIXERDEV)
 		unregister_sound_mixer(ps2sd_mixers[0].mixer);
-	ps2sd_mc.init &= ~INIT_REGMIXERDEV;
+	ps2sd_mc.init &= ~PS2SD_INIT_REGMIXERDEV;
 
-	if (ps2sd_mc.init & INIT_IOP)
+	if (ps2sd_mc.init & PS2SD_INIT_IOP)
 		ps2sdcall_end(&resiop);
-	ps2sd_mc.init &= ~INIT_IOP;
+	ps2sd_mc.init &= ~PS2SD_INIT_IOP;
 
 	ps2sd_mc.init = 0;
 
@@ -2268,51 +2756,13 @@ ps2sd_cleanup()
 	}
 #endif
 
-	ps2sif_unlock(ps2sd_mc.lock);
+	if (ps2sd_mc.lock)
+		ps2sif_unlock(ps2sd_mc.lock);
 }
 
-/*
- * module stuff
- */
-#ifdef MODULE
-int
-init_module(void)
-{
-	int res;
+module_init(ps2sd_init);
+module_exit(ps2sd_cleanup);
 
-#ifdef PS2SD_DEBUG
-	if (ps2sd_debug == -1) {
-		printk(KERN_CRIT "bis for ps2sd_debug:\n");
-		printk(KERN_CRIT "%12s: %08x\n", "verbose",	DBG_VERBOSE);
-		printk(KERN_CRIT "%12s: %08x\n", "information",	DBG_INFO);
-		printk(KERN_CRIT "%12s: %08x\n", "interrupt",	DBG_INTR);
-		printk(KERN_CRIT "%12s: %08x\n", "diagnostic",	DBG_DIAG);
-		printk(KERN_CRIT "%12s: %08x\n", "write",	DBG_WRITE);
-		printk(KERN_CRIT "%12s: %08x\n", "mixer",	DBG_MIXER);
-		printk(KERN_CRIT "%12s: %08x\n", "ioctl",	DBG_IOCTL);
-		printk(KERN_CRIT "%12s: %08x\n", "dma stat",	DBG_DMASTAT);
-		printk(KERN_CRIT "%12s: %08x\n", "trace",	DBG_TRACE);
-		printk(KERN_CRIT "%12s: %08x\n", "RPC",		DBG_RPC);
-		printk(KERN_CRIT "%12s: %08x\n", "RPC server",	DBG_RPCSVC);
-		return -1;
-	}
-#endif
-
-	DPRINT(DBG_INFO, "load\n");
-        SOUND_LOCK;
-	if ((res = ps2sd_init()) < 0) {
-		ps2sd_cleanup();
-		return res;
-	}
-
-	return 0;
-}
-
-void
-cleanup_module(void)
-{
-	DPRINT(DBG_INFO, "unload\n");
-	ps2sd_cleanup();
-        SOUND_LOCK_END;
-}
-#endif /* MODULE */
+MODULE_AUTHOR("Sony Computer Entertainment Inc.");
+MODULE_DESCRIPTION("PlayStation 2 sound driver");
+MODULE_LICENSE("GPL");

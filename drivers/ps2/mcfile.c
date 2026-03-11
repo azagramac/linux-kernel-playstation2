@@ -1,13 +1,13 @@
 /*
  *  PlayStation 2 Memory Card driver
  *
- *        Copyright (C) 2000, 2001  Sony Computer Entertainment Inc.
+ *        Copyright (C) 2000-2002  Sony Computer Entertainment Inc.
  *
  *  This file is subject to the terms and conditions of the GNU General
  *  Public License Version 2. See the file "COPYING" in the main
  *  directory of this archive for more details.
  *
- * $Id: mcfile.c,v 1.10.6.1 2001/09/19 10:08:22 takemura Exp $
+ * $Id: mcfile.c,v 1.1.2.3 2002/11/20 10:48:14 takemura Exp $
  */
 
 #define __NO_VERSION__
@@ -15,7 +15,7 @@
 #include <linux/kernel.h>
 #include <linux/init.h>
 #include <linux/poll.h>
-#include <linux/malloc.h>
+#include <linux/slab.h>
 #include <linux/interrupt.h>
 #include <linux/signal.h>
 #include <linux/ps2/mcio.h>
@@ -25,7 +25,7 @@
 #include "mc.h"
 #include "mccall.h"
 
-#define PS2MC_DEBUG
+//#define PS2MC_DEBUG
 #include "mcpriv.h"
 #include "mc_debug.h"
 
@@ -65,21 +65,25 @@ ps2mc_open(int portslot, const char *path, int mode)
 	default:
 		return -EINVAL;
 	}
-	if (mode & O_CREAT) {
+	if (mode & O_CREAT)
 		iopflags |= McCREAT;
+
+	if ((res = down_interruptible(&ps2mc_filesem)) < 0)
+		return (res);
+	DPRINT(DBG_FILESEM, "DOWN file sem(->%d)\n",
+	       ps2mc_filesem.count.counter);
+	res = ps2sif_lock_interruptible(ps2mc_lock, "mc open");
+	if (res < 0) {
+		up(&ps2mc_filesem);
+		return (res);
+	}
+	if (mode & O_CREAT) {
 		/*
 		 * This might create a new entry, thereby,
 		 * invalidate directory cache.
 		 */
 		ps2mc_dircache_invalidate(portslot);
 	}
-
-	if ((res = down_interruptible(&ps2mc_filesem)) < 0)
-		return (res);
-	DPRINT(DBG_FILESEM, "DOWN file sem(->%d)\n",
-	       ps2mc_filesem.count.counter);
-	if ((res = ps2sif_lock(&ps2mc_lock, "mc open")) < 0)
-		return (res);
 
 	res = 0;
 	if (ps2mclib_Open(PS2MC_PORT(portslot), PS2MC_SLOT(portslot),
@@ -108,8 +112,8 @@ ps2mc_open(int portslot, const char *path, int mode)
 	}
 
  out:
-	ps2sif_unlock(&ps2mc_lock);
 	if (res < 0) {
+		ps2sif_unlock(ps2mc_lock);
 		up(&ps2mc_filesem);
 		DPRINT(DBG_FILESEM, "UP file sem(->%d)\n",
 		       ps2mc_filesem.count.counter);
@@ -117,11 +121,13 @@ ps2mc_open(int portslot, const char *path, int mode)
 		if (MAXFILEDESC <= res) {
 			printk(KERN_CRIT "ps2mc: ERROR: unexpected fd=%d\n",
 			       res);
+			ps2sif_unlock(ps2mc_lock);
 			up(&ps2mc_filesem);
 			DPRINT(DBG_FILESEM, "UP file sem(->%d)\n",
 			       ps2mc_filesem.count.counter);
 		} else {
 			openedfd |= (1 << res);
+			ps2sif_unlock(ps2mc_lock);
 		}
 	}
 	return (res);
@@ -132,8 +138,13 @@ ps2mc_close(int fd)
 {
 	int res, result;
 
-	if ((res = ps2sif_lock(&ps2mc_lock, "mc close")) < 0) {
+	res = ps2sif_lock_interruptible(ps2mc_lock, "mc close");
+	if (res < 0)
 		return (res);
+
+	if (fd < 0 || MAXFILEDESC <= fd || !(openedfd & (1 << fd))) {
+		ps2sif_unlock(ps2mc_lock);
+		return -EBADF;
 	}
 
 	res = 0;
@@ -158,13 +169,11 @@ ps2mc_close(int fd)
 	}
 
  out:
-	ps2sif_unlock(&ps2mc_lock);
-	if (0 <= fd && fd < MAXFILEDESC && (openedfd & (1 << fd))) {
-		up(&ps2mc_filesem);
-		DPRINT(DBG_FILESEM, "UP file sem(->%d)\n",
-		       ps2mc_filesem.count.counter);
-		openedfd &= ~(1 << fd);
-	}
+	openedfd &= ~(1 << fd);
+	ps2sif_unlock(ps2mc_lock);
+	up(&ps2mc_filesem);
+	DPRINT(DBG_FILESEM, "UP file sem(->%d)\n",
+	       ps2mc_filesem.count.counter);
 
 	return (res);
 }
@@ -174,9 +183,9 @@ ps2mc_lseek(int fd, off_t offset, int whence)
 {
 	int res, result;
 
-	if ((res = ps2sif_lock(&ps2mc_lock, "mc lseek")) < 0) {
+	res = ps2sif_lock_interruptible(ps2mc_lock, "mc lseek");
+	if (res < 0)
 		return (res);
-	}
 
 	res = 0;
 	if (ps2mclib_Seek(fd, offset, whence, &result) != 0) {
@@ -203,7 +212,7 @@ ps2mc_lseek(int fd, off_t offset, int whence)
 	}
 
  out:
-	ps2sif_unlock(&ps2mc_lock);
+	ps2sif_unlock(ps2mc_lock);
 
 	return (res);
 }
@@ -213,9 +222,9 @@ ps2mc_write(int fd, const void *buf, size_t size)
 {
 	int res, result;
 
-	if ((res = ps2sif_lock(&ps2mc_lock, "mc write")) < 0) {
+	res = ps2sif_lock_interruptible(ps2mc_lock, "mc write");
+	if (res < 0)
 		return (res);
-	}
 
 	res = 0;
 	if (ps2mclib_Write(fd, (char*)buf, size, &result) != 0) {
@@ -245,7 +254,7 @@ ps2mc_write(int fd, const void *buf, size_t size)
 	}
 
  out:
-	ps2sif_unlock(&ps2mc_lock);
+	ps2sif_unlock(ps2mc_lock);
 
 	return (res);
 }
@@ -255,9 +264,9 @@ ps2mc_read(int fd, const void *buf, size_t size)
 {
 	int res, result;
 
-	if ((res = ps2sif_lock(&ps2mc_lock, "mc read")) < 0) {
+	res = ps2sif_lock_interruptible(ps2mc_lock, "mc read");
+	if (res < 0)
 		return (res);
-	}
 
 	res = 0;
 	if (ps2mclib_Read(fd, (char*)buf, size, &result) != 0) {
@@ -287,7 +296,7 @@ ps2mc_read(int fd, const void *buf, size_t size)
 	}
 
  out:
-	ps2sif_unlock(&ps2mc_lock);
+	ps2sif_unlock(ps2mc_lock);
 
 	return (res);
 }

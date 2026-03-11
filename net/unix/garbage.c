@@ -17,11 +17,12 @@
  *
  *  - explicit stack instead of recursion
  *  - tail recurse on first born instead of immediate push/pop
+ *  - we gather the stuff that should not be killed into tree
+ *    and stack is just a path from root to the current pointer.
  *
  *  Future optimizations:
  *
  *  - don't just push entire root set; process in place
- *  - use linked list for internal stack
  *
  *	This program is free software; you can redistribute it and/or
  *	modify it under the terms of the GNU General Public License
@@ -48,8 +49,18 @@
  *		such socket and closed it (descriptor). That would happen on
  *		each unix_gc() until the accept(). Since the struct file in
  *		question would go to the free list and might be reused...
- *		That might be the reason of random oopses on close_fp() in
- *		unrelated processes.
+ *		That might be the reason of random oopses on filp_close()
+ *		in unrelated processes.
+ *
+ *	AV		28 Feb 1999
+ *		Kill the explicit allocation of stack. Now we keep the tree
+ *		with root in dummy + pointer (gc_current) to one of the nodes.
+ *		Stack is represented as path from gc_current to dummy. Unmark
+ *		now means "add to tree". Push == "make it a son of gc_current".
+ *		Pop == "move gc_current to parent". We keep only pointers to
+ *		parents (->gc_tree).
+ *	AV		1 Mar 1999
+ *		Damn. Added missing check for ->dead in listen queues scanning.
  *
  */
  
@@ -60,12 +71,11 @@
 #include <linux/un.h>
 #include <linux/net.h>
 #include <linux/fs.h>
-#include <linux/malloc.h>
+#include <linux/slab.h>
 #include <linux/skbuff.h>
 #include <linux/netdevice.h>
 #include <linux/file.h>
 #include <linux/proc_fs.h>
-#include <linux/vmalloc.h>
 
 #include <net/sock.h>
 #include <net/tcp.h>
@@ -74,9 +84,13 @@
 
 /* Internal data structures and random procedures: */
 
-static unix_socket **stack;	/* stack of objects to mark */
-static int in_stack = 0;	/* first free entry in stack */
-static int max_stack;		/* Top of stack */
+#define GC_HEAD		((unix_socket *)(-1))
+#define GC_ORPHAN	((unix_socket *)(-3))
+
+static unix_socket *gc_current=GC_HEAD;	/* stack of objects to mark */
+
+atomic_t unix_tot_inflight = ATOMIC_INIT(0);
+
 
 extern inline unix_socket *unix_get_socket(struct file *filp)
 {
@@ -86,7 +100,7 @@ extern inline unix_socket *unix_get_socket(struct file *filp)
 	/*
 	 *	Socket ?
 	 */
-	if (inode && inode->i_sock) {
+	if (inode->i_sock) {
 		struct socket * sock = &inode->u.socket_i;
 		struct sock * s = sock->sk;
 
@@ -107,47 +121,45 @@ extern inline unix_socket *unix_get_socket(struct file *filp)
 void unix_inflight(struct file *fp)
 {
 	unix_socket *s=unix_get_socket(fp);
-	if(s)
-		s->protinfo.af_unix.inflight++;
+	if(s) {
+		atomic_inc(&s->protinfo.af_unix.inflight);
+		atomic_inc(&unix_tot_inflight);
+	}
 }
 
 void unix_notinflight(struct file *fp)
 {
 	unix_socket *s=unix_get_socket(fp);
-	if(s)
-		s->protinfo.af_unix.inflight--;
+	if(s) {
+		atomic_dec(&s->protinfo.af_unix.inflight);
+		atomic_dec(&unix_tot_inflight);
+	}
 }
 
 
 /*
  *	Garbage Collector Support Functions
  */
- 
-extern inline void push_stack(unix_socket *x)
-{
-	if (in_stack == max_stack)
-		panic("can't push onto full stack");
-	stack[in_stack++] = x;
-}
 
 extern inline unix_socket *pop_stack(void)
 {
-	if (in_stack == 0)
-		panic("can't pop empty gc stack");
-	return stack[--in_stack];
+	unix_socket *p=gc_current;
+	gc_current = p->protinfo.af_unix.gc_tree;
+	return p;
 }
 
 extern inline int empty_stack(void)
 {
-	return in_stack == 0;
+	return gc_current == GC_HEAD;
 }
 
 extern inline void maybe_unmark_and_push(unix_socket *x)
 {
-	if (!(x->protinfo.af_unix.marksweep&MARKED))
+	if (x->protinfo.af_unix.gc_tree != GC_ORPHAN)
 		return;
-	x->protinfo.af_unix.marksweep&=~MARKED;
-	push_stack(x);
+	sock_hold(x);
+	x->protinfo.af_unix.gc_tree = gc_current;
+	gc_current = x;
 }
 
 
@@ -155,37 +167,24 @@ extern inline void maybe_unmark_and_push(unix_socket *x)
 
 void unix_gc(void)
 {
-	static int in_unix_gc=0;
+	static DECLARE_MUTEX(unix_gc_sem);
 	int i;
 	unix_socket *s;
 	struct sk_buff_head hitlist;
 	struct sk_buff *skb;
-	
+
 	/*
 	 *	Avoid a recursive GC.
 	 */
 
-	if(in_unix_gc)
+	if (down_trylock(&unix_gc_sem))
 		return;
-	in_unix_gc=1;
-	
-	if(stack==NULL || max_files>max_stack)
-	{
-		if(stack)
-			vfree(stack);
-		stack=(unix_socket **)vmalloc(max_files*sizeof(struct unix_socket *));
-		if(stack==NULL)
-		{
-			printk(KERN_NOTICE "unix_gc: deferred due to low memory.\n");
-			in_unix_gc=0;
-			return;
-		}
-		max_stack=max_files;
-	}
-	
+
+	read_lock(&unix_table_lock);
+
 	forall_unix_sockets(i, s)
 	{
-		s->protinfo.af_unix.marksweep|=MARKED;
+		s->protinfo.af_unix.gc_tree=GC_ORPHAN;
 	}
 	/*
 	 *	Everything is now marked 
@@ -211,7 +210,7 @@ void unix_gc(void)
 		 *	in flight we are in use.
 		 */
 		if(s->socket && s->socket->file &&
-		   s->socket->file->f_count > s->protinfo.af_unix.inflight)
+		   file_count(s->socket->file) > atomic_read(&s->protinfo.af_unix.inflight))
 			maybe_unmark_and_push(s);
 	}
 
@@ -222,8 +221,9 @@ void unix_gc(void)
 	while (!empty_stack())
 	{
 		unix_socket *x = pop_stack();
-		unix_socket *f=NULL,*sk;
-tail:		
+		unix_socket *sk;
+
+		spin_lock(&x->receive_queue.lock);
 		skb=skb_peek(&x->receive_queue);
 		
 		/*
@@ -250,49 +250,28 @@ tail:
 					 */
 					if((sk=unix_get_socket(*fp++))!=NULL)
 					{
-						/*
-						 *	Remember the first,
-						 *	unmark the rest.
-						 */
-						if(f==NULL)
-							f=sk;
-						else
-							maybe_unmark_and_push(sk);
+						maybe_unmark_and_push(sk);
 					}
 				}
 			}
 			/* We have to scan not-yet-accepted ones too */
-			if (UNIXCB(skb).attr & MSG_SYN) {
-				if (f==NULL)
-					f=skb->sk;
-				else
-					maybe_unmark_and_push(skb->sk);
+			if (x->state == TCP_LISTEN) {
+				maybe_unmark_and_push(skb->sk);
 			}
 			skb=skb->next;
 		}
-		/*
-		 *	Handle first born specially 
-		 */
-
-		if (f) 
-		{
-			if ((f->protinfo.af_unix.marksweep&MARKED))
-			{
-				f->protinfo.af_unix.marksweep&=~MARKED;
-				x=f;
-				f=NULL;
-				goto tail;
-			}
-		}
+		spin_unlock(&x->receive_queue.lock);
+		sock_put(x);
 	}
 
 	skb_queue_head_init(&hitlist);
 
 	forall_unix_sockets(i, s)
 	{
-		if (s->protinfo.af_unix.marksweep&MARKED)
+		if (s->protinfo.af_unix.gc_tree == GC_ORPHAN)
 		{
 			struct sk_buff *nextsk;
+			spin_lock(&s->receive_queue.lock);
 			skb=skb_peek(&s->receive_queue);
 			while(skb && skb != (struct sk_buff *)&s->receive_queue)
 			{
@@ -302,21 +281,21 @@ tail:
 				 */
 				if(UNIXCB(skb).fp)
 				{
-					skb_unlink(skb);
-					skb_queue_tail(&hitlist,skb);
+					__skb_unlink(skb, skb->list);
+					__skb_queue_tail(&hitlist,skb);
 				}
 				skb=nextsk;
 			}
+			spin_unlock(&s->receive_queue.lock);
 		}
+		s->protinfo.af_unix.gc_tree = GC_ORPHAN;
 	}
+	read_unlock(&unix_table_lock);
 
 	/*
 	 *	Here we are. Hitlist is filled. Die.
 	 */
 
-	while ((skb=skb_dequeue(&hitlist))!=NULL) {
-		kfree_skb(skb);
-	}
-
-	in_unix_gc=0;
+	__skb_queue_purge(&hitlist);
+	up(&unix_gc_sem);
 }

@@ -80,14 +80,6 @@ struct icmphdr {
   } un;
 };
 
-#ifdef __KERNEL__
-
-struct icmp_err {
-  int		errno;
-  unsigned	fatal:1;
-};
-#endif
-
 /*
  *	constants for (set|get)sockopt
  */

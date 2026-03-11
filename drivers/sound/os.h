@@ -4,11 +4,9 @@
 #define MANUAL_PNP
 #undef  DO_TIMINGS
 
-#ifdef MODULE
-#define __NO_VERSION__
 #include <linux/module.h>
 #include <linux/version.h>
-#endif
+
 #if LINUX_VERSION_CODE > 131328
 #define LINUX21X
 #endif
@@ -22,7 +20,7 @@
 #include <asm/param.h>
 #include <linux/ptrace.h>
 #include <linux/sched.h>
-#include <linux/malloc.h>
+#include <linux/slab.h>
 #include <linux/ioport.h>
 #include <asm/page.h>
 #include <asm/system.h>

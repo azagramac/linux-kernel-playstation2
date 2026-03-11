@@ -1,3 +1,5 @@
+/* $USAGI: if_inet6.h,v 1.19 2002/03/13 13:39:47 yoshfuji Exp $ */
+
 /*
  *	inet6 interface/address list definitions
  *	Linux INET6 implementation 
@@ -15,24 +17,10 @@
 #ifndef _NET_IF_INET6_H
 #define _NET_IF_INET6_H
 
-/* These flags match corresponding IFA_F_* flags but ADDR_INVALID,
-   which is invisible externally.
- */
+#include <net/snmp.h>
 
-#define ADDR_PERMANENT	0x80
-
-#define DAD_COMPLETE	0x00
-#define DAD_INCOMPLETE	0x40
-#define DAD_STATUS	0x40
-
-#define ADDR_STATUS	0x21
-#define ADDR_DEPRECATED 0x20
-#define ADDR_INVALID	0x01
-
-
-
-#define IF_RA_RCVD	0x20
-#define IF_RS_SENT	0x10
+#define IF_RA_RCVD	0x20	/* for inet6_dev.if_flags */
+#define IF_RS_SENT	0x10	/* for inet6_dev.if_flags */
 
 #ifdef __KERNEL__
 
@@ -44,6 +32,8 @@ struct inet6_ifaddr
 	__u32			valid_lft;
 	__u32			prefered_lft;
 	unsigned long		tstamp;
+	atomic_t		refcnt;
+	spinlock_t		lock;
 
 	__u8			probes;
 	__u8			flags;
@@ -56,8 +46,16 @@ struct inet6_ifaddr
 
 	struct inet6_ifaddr	*lst_next;      /* next addr in addr_lst */
 	struct inet6_ifaddr	*if_next;       /* next addr in inet6_dev */
-};
 
+#ifdef CONFIG_IPV6_PRIVACY
+	struct inet6_ifaddr	*tmp_next;	/* next addr in tempaddr_lst */
+	struct inet6_ifaddr	*ifpub;
+
+	int			regen_count;
+#endif
+
+	int			dead;
+};
 
 struct ipv6_mc_socklist
 {
@@ -73,12 +71,32 @@ struct ipv6_mc_socklist
 struct ifmcaddr6
 {
 	struct in6_addr		mca_addr;
-	struct device		*dev;
+	struct inet6_dev	*idev;
 	struct ifmcaddr6	*next;
-	struct ifmcaddr6	*if_next;
 	struct timer_list	mca_timer;
 	unsigned		mca_flags;
-	atomic_t		mca_users;	
+	int			mca_users;
+	atomic_t		mca_refcnt;
+	spinlock_t		mca_lock;
+};
+
+/* Anycast stuff */
+
+struct ipv6_ac_socklist
+{
+	struct in6_addr		acl_addr;
+	int			acl_ifindex;
+	struct ipv6_ac_socklist	*acl_next;
+};
+
+struct ifacaddr6
+{
+	struct in6_addr		aca_addr;
+	struct inet6_dev	*aca_idev;
+	struct ifacaddr6	*aca_next;
+	int			aca_users;
+	atomic_t		aca_refcnt;
+	spinlock_t		aca_lock;
 };
 
 #define	IFA_HOST	IPV6_ADDR_LOOPBACK
@@ -98,26 +116,73 @@ struct ipv6_devconf
 	int		rtr_solicits;
 	int		rtr_solicit_interval;
 	int		rtr_solicit_delay;
+	int		bindv6only;
+#ifdef CONFIG_IPV6_NODEINFO
+	int		accept_ni;
+#endif
+#ifdef CONFIG_IPV6_PRIVACY
+	int		use_tempaddr;
+	int		temp_valid_lft;
+	int		temp_prefered_lft;
+	int		regen_max_retry;
+	int		max_desync_factor;
+#endif
 
 	void		*sysctl;
 };
 
+/* XXX: put this into include/linux/in6.h (or so) as in6_prefix{} ? */
+struct ipv6_prefix {
+	struct in6_addr		ip6p_prefix;	/* prefix */
+	__u32			ip6p_len;	/* prefix length */
+};
+
+struct inet6_prefix {
+	struct 	list_head	list;		/* list of prefixes */
+	struct in6_addr		prefix;		/* prefix */
+	__u32			prefix_len;	/* prefix length */
+	__u32			lifetime;	/* lifetime for prefix */
+	unsigned long		timestamp;	/* last jiffies updated */
+};
+
+struct ipv6_devstat{
+	struct proc_dir_entry *	proc_dir_entry;
+	struct ipv6_mib		ipv6[NR_CPUS*2];	/* RFC 2465 */
+	struct icmpv6_mib	icmpv6[NR_CPUS*2];	/* RFC 2466 */
+};
+
 struct inet6_dev 
 {
-	struct device		*dev;
+	struct net_device		*dev;
 
 	struct inet6_ifaddr	*addr_list;
 	struct ifmcaddr6	*mc_list;
+#ifdef CONFIG_IPV6_ANYCAST
+	struct ifacaddr6	*ac_list;
+#endif
+	struct list_head	prefix_list;
+	spinlock_t		prefix_lock;
+	rwlock_t		lock;
+	atomic_t		refcnt;
 	__u32			if_flags;
+	int			dead;
+
+#ifdef CONFIG_IPV6_PRIVACY
+	u8			rndid[8];
+	u8			entropy[8];
+	struct timer_list	regen_timer;
+	struct inet6_ifaddr	*tempaddr_list;
+#endif
 
 	struct neigh_parms	*nd_parms;
 	struct inet6_dev	*next;
 	struct ipv6_devconf	cnf;
+	struct ipv6_devstat	stats;
 };
 
 extern struct ipv6_devconf ipv6_devconf;
 
-extern __inline__ void ipv6_eth_mc_map(struct in6_addr *addr, char *buf)
+static inline void ipv6_eth_mc_map(struct in6_addr *addr, char *buf)
 {
 	/*
 	 *	+-------+-------+-------+-------+-------+-------+
@@ -129,6 +194,65 @@ extern __inline__ void ipv6_eth_mc_map(struct in6_addr *addr, char *buf)
 	buf[1]= 0x33;
 
 	memcpy(buf + 2, &addr->s6_addr32[3], sizeof(__u32));
+}
+
+static inline void ipv6_tr_mc_map(struct in6_addr *addr, char *buf)
+{
+	/* All nodes FF01::1, FF02::1, FF02::1:FFxx:xxxx */
+
+	if (((addr->s6_addr[0] == 0xFF) &&
+	    ((addr->s6_addr[1] == 0x01) || (addr->s6_addr[1] == 0x02)) &&
+	     (addr->s6_addr16[1] == 0) &&
+	     (addr->s6_addr32[1] == 0) &&
+	     (addr->s6_addr32[2] == 0) &&
+	     (addr->s6_addr16[6] == 0) &&
+	     (addr->s6_addr[15] == 1)) ||
+	    ((addr->s6_addr[0] == 0xFF) &&
+	     (addr->s6_addr[1] == 0x02) &&
+	     (addr->s6_addr16[1] == 0) &&
+	     (addr->s6_addr32[1] == 0) &&
+	     (addr->s6_addr16[4] == 0) &&
+	     (addr->s6_addr[10] == 0) &&
+	     (addr->s6_addr[11] == 1) &&
+	     (addr->s6_addr[12] == 0xff)))
+	{
+		buf[0]=0xC0;
+		buf[1]=0x00;
+		buf[2]=0x01;
+		buf[3]=0x00;
+		buf[4]=0x00;
+		buf[5]=0x00;
+	/* All routers FF0x::2 */
+	} else if ((addr->s6_addr[0] ==0xff) &&
+		((addr->s6_addr[1] & 0xF0) == 0) &&
+		(addr->s6_addr16[1] == 0) &&
+		(addr->s6_addr32[1] == 0) &&
+		(addr->s6_addr32[2] == 0) &&
+		(addr->s6_addr16[6] == 0) &&
+		(addr->s6_addr[15] == 2))
+	{
+		buf[0]=0xC0;
+		buf[1]=0x00;
+		buf[2]=0x02;
+		buf[3]=0x00;
+		buf[4]=0x00;
+		buf[5]=0x00;
+	} else {
+		unsigned char i ; 
+		
+		i = addr->s6_addr[15] & 7 ; 
+		buf[0]=0xC0;
+		buf[1]=0x00;
+		buf[2]=0x00;
+		buf[3]=0x01 << i ; 
+		buf[4]=0x00;
+		buf[5]=0x00;
+	}
+}
+
+static inline void ipv6_arcnet_mc_map(struct in6_addr *addr, char *buf)
+{
+	buf[0] = 0x00;
 }
 #endif
 #endif

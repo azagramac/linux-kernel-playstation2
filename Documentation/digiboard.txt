@@ -8,11 +8,6 @@ The Digiboard Driver for Linux supports the following boards:
  switches) You can use up to 4 cards with this driver and it should work
  on other architectures than intel also.
 
-In case you have problems with this version (1.6.1) of this driver, please
-email directly to me as I made the last update. It you have a report about
-running it on other architectures than intel, email me, so I can document
-it here.
-
 A version of this driver has been taken by Digiboard to make a driver
 software package which supports also PC/Xem cards and newer PCI cards
 but it doesn't support the old PC/Xi cards and it isn't yet ported to
@@ -20,7 +15,7 @@ linux-2.1.x and may not be usable on other architectures than intel now.
 It is available from ftp.digi.com/ftp.digiboard.com. You can write me if
 you need an patch for this driver.
 
-  Bernhard Kaindl (bkaindl@netway.at)  6. April 1997.
+Bernhard Kaindl (bkaindl@netway.at)  6. April 1997.
 
 Configuring the Driver
 ----------------------
@@ -29,7 +24,7 @@ The driver can be built direct into the kernel or as a module.
 The pcxx driver can be configured using the command line feature while
 loading the kernel with LILO or LOADLIN or, if built as a module,
 with arguments to insmod and modprobe or with parameters in
-/etc/conf.modules for modprobe and kerneld.
+/etc/modules.conf for modprobe and kerneld.
 
 After configuring the driver you need to create the device special files
 as described in "Device file creation:" below and set the appropriate
@@ -96,13 +91,13 @@ devices following that board, you can empty the io-value for that board:
 
 The remaining board still uses ttyD8-ttyD15 and cud8-cud15.
 
-Example line for /etc/conf.modules for use with kerneld and as default
+Example line for /etc/modules.conf for use with kerneld and as default
 parameters for modprobe:
 
 options pcxx           io=0x200 numports=8
 
 For kerneld to work you will likely need to add these two lines to your
-/etc/conf.modules:
+/etc/modules.conf:
 
 alias char-major-22    pcxx
 alias char-major-23    pcxx
@@ -111,7 +106,7 @@ alias char-major-23    pcxx
 Boot-time configuration when linked into the kernel
 ---------------------------------------------------
 
-Per Board to be configured, pass a digi= commandline parameter to the
+Per board to be configured, pass a digi= command-line parameter to the
 kernel using lilo or loadlin. It consists of a string of comma separated
 identifiers or integers.  The 6 values in order are:
 
@@ -142,7 +137,7 @@ there is an alternate form, in which you must use decimal values only:
 
    append="digi=1,0,0,16,512,851968"
 
-If you don't give a digi= commandline, the compiled-in defaults of
+If you don't give a digi= command line, the compiled-in defaults of
 board 1: io=0x200, membase=0xd0000, altpin=off and numports=16 are used.
 
 If you have the resources (io&mem) free for use, configure your board to
@@ -153,24 +148,12 @@ ports.
 Sources of Information
 ----------------------
 
-Webpage: http://private.fuller.edu/clameter/digi.html
+Please contact digi directly digilnux@dgii.com. Forward any information of
+general interest to me so that I can include it on the webpage.
 
-Mailing List: digiboard@list.fuller.edu
+Web page: http://lameter.com/digi
 
-(Write e-mail to that address to subscribe. Common ListServ commands work.
-Archive of messages available)
-
-Christoph Lameter (clameter@fuller.edu) 16. April 1996.
-
-Supporting Tools
-----------------
-
-Some tools and more detailed information can be found at
-ftp://ftp.fuller.edu/Linux/digi
-
-The "ditty" tool described in the Digiboard Manuals for other Unixes
-is also available.
-
+Christoph Lameter (christoph@lameter.com) Aug 14, 2000.
 
 Device file creation
 --------------------

@@ -7,7 +7,7 @@
  * Public License Version 2. See the file "COPYING" in the main
  * directory of this archive for more details.
  *
- * $Id: sdcnv.c,v 1.3.6.2 2001/09/19 10:08:23 takemura Exp $
+ * $Id: sdcnv.c,v 1.1.2.2 2002/04/16 09:49:55 takemura Exp $
  */
 
 short ps2sd_mulaw2liner16[] = {

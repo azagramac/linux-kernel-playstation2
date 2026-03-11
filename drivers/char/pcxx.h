@@ -51,6 +51,7 @@ struct board_info	{
 	ulong  membase;
 	ulong  memsize;
 	ushort first_minor;
+	void *region;
 };
 
 
@@ -88,8 +89,8 @@ struct channel {
 	int							blocked_open;
 	int							close_delay;
 	int							event;
-	struct wait_queue			*open_wait;
-	struct wait_queue			*close_wait;
+	wait_queue_head_t			open_wait;
+	wait_queue_head_t			close_wait;
 	struct tq_struct			tqueue;
 							/* ------------ Async control data ------------- */
 	unchar						modemfake;      /* Modem values to be forced */
@@ -119,6 +120,7 @@ struct channel {
 	unchar						*txptr;
 	unchar						*rxptr;
 	unchar						*tmp_buf;		/* Temp buffer */
+	struct semaphore				tmp_buf_sem;
 							/* ---- Termios data ---- */
 	ulong						c_iflag;
 	ulong						c_cflag;
